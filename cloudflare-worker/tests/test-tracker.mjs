@@ -13,6 +13,8 @@
  */
 
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { FakeKV, FakeD1 } from './fakes.mjs';
 import { recordPlay, readQueue } from '../lib/tracker.js';
 import { addAccount, readHistory, getAccount, database } from '../lib/db.js';
@@ -645,6 +647,26 @@ await test('cards: seasons of one show share a card, named after the show in ran
 
   const unknown = Rows.rowMetas([e(999999901, 'Too new for the id map')], { byId });
   assert.equal(unknown[0].id, 'anilist:999999901', 'a show the id map does not know yet still gets a card');
+});
+
+console.log('\nsettings page');
+
+await test('the settings page script parses, as the browser receives it', async () => {
+  // The page lives in a template string inside the worker. Twice a slip in
+  // it went unnoticed because nothing ever ran it: a stray call that left
+  // the login buttons dead, and a brace too many. This reads the page the
+  // way a browser gets it and compiles its script without running it.
+  const source = readFileSync(fileURLToPath(new URL('../worker-github.js', import.meta.url)), 'utf8');
+  const start = source.indexOf('const CONFIGURE_HTML = `') + 'const CONFIGURE_HTML = `'.length;
+  const end = source.indexOf('`;', start);
+  assert.ok(start > 100 && end > start, 'the page template was found');
+  const html = new Function('return `' + source.slice(start, end) + '`')();
+  const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]);
+  assert.ok(scripts.length >= 1 && scripts.join('').length > 10000, 'the page has its script');
+  for (const script of scripts) new Function(script);   // throws on a syntax error
+  // A single backslash in the template is dropped before the browser sees
+  // it: /\s+/ would arrive as /s+/ and replace the letter s.
+  assert.ok(!/replace\(\/s\+\/g/.test(html), 'no whitespace pattern lost its backslash');
 });
 
 console.log('\nlogin reminder');

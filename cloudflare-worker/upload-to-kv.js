@@ -82,11 +82,6 @@ const FILES = {
     path: path.join(DATA_DIR, 'filter-options.json'),
     desc: 'Filter options',
   },
-  mappings: {
-    key: `mappings:${CACHE_BUSTER}`,
-    path: path.join(DATA_DIR, 'id-mappings.json'),
-    desc: 'ID mappings',
-  },
   rows: {
     key: `rows:${CACHE_BUSTER}`,
     path: path.join(DATA_DIR, 'rows.json'),
@@ -258,8 +253,5 @@ for (const name of toUpload) {
 }
 
 console.log('\n✓ All uploads complete!');
-console.log('\nThe worker will now read catalog data from KV instead of GitHub raw.');
-console.log('To update the catalog after changes:');
-console.log('  1. Bump CACHE_BUSTER in cloudflare-worker/worker-github.js');
-console.log('  2. Re-run: node cloudflare-worker/upload-to-kv.js');
-console.log('  3. Deploy: cd cloudflare-worker && npx wrangler deploy');
+console.log('\nThe addon reads these from KV. The daily and weekly jobs run this for you');
+console.log('(.github/workflows); to do it by hand: node cloudflare-worker/upload-to-kv.js rows filters index titles');

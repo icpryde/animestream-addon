@@ -1,12 +1,27 @@
 /**
  * AniList Reading Steiner - Stremio / Nuvio addon on a Cloudflare Worker
  *
- * AniList lists as catalogs, plus episode progress written back to AniList.
- * Based on AnimeStream by Zen0-99 (github.com/Zen0-99/animestream-addon),
- * which this file still shares its catalog code with.
+ * What this file does: answers the apps (manifest, rows, search, pages, the
+ * "episode started" signal) and serves the settings page. What it leaves to
+ * the modules in lib/:
  *
- * A lightweight serverless Stremio addon that fetches catalog data from GitHub.
- * No embedded data - stays under Cloudflare's 1MB limit easily.
+ *   rows.js      the addon's own rows, built daily from AniList
+ *   lists.js     the user's AniList lists as rows
+ *   tracker.js   the queue of episodes waiting to be written to AniList
+ *   adjust.js    episode counts set by hand on the settings page
+ *   sync.js      the two endpoints the sync job talks to
+ *   dispatch.js  starting the sync job on GitHub the moment there is work
+ *   idmap.js     which AniList entry a season and episode belong to
+ *   meta.js      pages for shows that have no IMDb id
+ *   notice.js    the reminder that the AniList login is running out
+ *
+ * The worker never calls AniList: AniList turns Cloudflare away. The sync
+ * job (agent/sync.mjs, run by GitHub Actions) does that side.
+ *
+ * It started as a fork of AnimeStream by Zen0-99
+ * (github.com/Zen0-99/animestream-addon). The stock catalog it still reads
+ * (a KV index of about 7,800 titles) is that project's; here it only serves
+ * search and pages for the titles found through it.
  */
 
 import { mapInfo, resolveVideo } from './lib/idmap.js';
@@ -27,12 +42,12 @@ import {
 } from './lib/rows.js';
 
 // ===== CONFIGURATION =====
-const GITHUB_RAW_BASE = 'https://raw.githubusercontent.com/Zen0-99/animestream-addon/master/data';
+const GITHUB_RAW_BASE = 'https://raw.githubusercontent.com/icpryde/animestream-addon/personal/data';
 const CACHE_TTL = 21600; // 6 hours cache for GitHub data (catalog is static, rarely updates)
 const CACHE_BUSTER = 'v17'; // Change this to bust cache after catalog updates (also names the KV catalog keys)
 // Folded into edge-cached responses only. Bump when a deploy changes what a
 // cached response says (manifest name, ids, page layout) without new data.
-const RESPONSE_CACHE_VERSION = 'r7';
+const RESPONSE_CACHE_VERSION = 'r10';
 // Part of the icon's address, so apps and browsers fetch a redrawn icon at once.
 const LOGO_VERSION = '2';
 const MANIFEST_CACHE_TTL = 3600; // 1 hour: a renamed or re-versioned addon shows up the same day
@@ -44,27 +59,6 @@ const RATE_LIMIT_WINDOW = 60000; // 1 minute window
 const RATE_LIMIT_MAX_REQUESTS = 120; // Max 120 requests per minute per IP (2/sec average)
 const rateLimitMap = new Map();
 const MAX_RATE_LIMIT_ENTRIES = 1000; // Prevent memory issues
-
-// ===== HAGLUND API (ID MAPPING) CONFIGURATION =====
-// Haglund API maps between AniList, MAL, Kitsu, and IMDB IDs
-// Source: https://github.com/aliyss/syncribullet uses this API
-const HAGLUND_API_BASE = 'https://arm.haglund.dev/api/v2';
-const HAGLUND_CACHE_TTL = 86400; // 24 hour cache for ID mappings (they don't change often)
-
-// Caches for external API data
-let haglundIdCache = new Map();
-const MAX_HAGLUND_CACHE_ENTRIES = 500; // Prevent memory issues
-
-// ===== SCROBBLING CONFIGURATION =====
-// AniList API for scrobbling (updating watch progress)
-// Based on syncribullet: https://github.com/aliyss/syncribullet
-const ANILIST_API_BASE = 'https://graphql.anilist.co';
-const ANILIST_OAUTH_URL = 'https://anilist.co/api/v2/oauth/authorize';
-
-// MAL API for scrobbling (requires OAuth2)
-const MAL_API_BASE = 'https://api.myanimelist.net/v2';
-const MAL_OAUTH_URL = 'https://myanimelist.net/v1/oauth2/authorize';
-const MAL_CLIENT_ID = 'e1c53f5d91d73133d628b7e2f56df992';
 
 // ===== KV API CACHE INFRASTRUCTURE =====
 // Global env reference - set at the start of each fetch handler invocation.
@@ -369,13 +363,6 @@ async function saveUserTokens(userId, tokens, env) {
   }
 }
 
-// Generate a short user ID from AniList/MAL user info
-function generateUserId(anilistUser, malUser) {
-  if (anilistUser?.id) return `al_${anilistUser.id}`;
-  if (malUser?.id) return `mal_${malUser.id}`;
-  // Fallback: random ID
-  return `u_${Math.random().toString(36).substring(2, 10)}`;
-}
 
 // ===== ANILIST SYNC (lists + episode tracking) =====
 // An install is identified by a random key, not by the AniList user id. The
@@ -417,6 +404,9 @@ function anilistUserAllowed(env, viewerId) {
 }
 
 // ===== CONSTANTS =====
+// How many cards one page of a row or a search holds.
+const PAGE_SIZE = 100;
+
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, OPTIONS',
@@ -476,324 +466,7 @@ function jsonResponse(data, options = {}) {
   return new Response(JSON.stringify(data), { status, headers });
 }
 
-// ===== HAGLUND API (ID MAPPING) FUNCTIONS =====
-// Maps between AniList, MAL, Kitsu, and IMDB IDs
-// Source pattern from syncribullet: https://github.com/aliyss/syncribullet
-// NOTE: Runtime MAL schedule API calls have been removed - we use pre-scraped
-// broadcastDay data from catalog.json instead (updated via incremental-update.js)
-
-/**
- * Get ID mappings from Haglund API
- * @param {string} id - The ID to look up
- * @param {string} source - Source type: 'anilist', 'mal', 'kitsu', or 'imdb'
- * @returns {Promise<Object>} Object with mapped IDs: { anilist, mal, kitsu, imdb }
- */
-async function getIdMappings(id, source) {
-  const cacheKey = `${source}:${id}`;
-  
-  // Check in-memory cache first
-  if (haglundIdCache.has(cacheKey)) {
-    return haglundIdCache.get(cacheKey);
-  }
-
-  // Check edge cache (persists across worker instance recyclings, 7d TTL)
-  const kvKey = `hl:ids:${cacheKey}`;
-  const kvCached = await edgeCacheGet(kvKey);
-  if (kvCached) {
-    haglundIdCache.set(cacheKey, kvCached);
-    return kvCached;
-  }
-  
-  // Cleanup in-memory cache if too large
-  if (haglundIdCache.size > MAX_HAGLUND_CACHE_ENTRIES) {
-    const entries = Array.from(haglundIdCache.entries());
-    const toDelete = entries.slice(0, Math.floor(MAX_HAGLUND_CACHE_ENTRIES / 2));
-    toDelete.forEach(([key]) => haglundIdCache.delete(key));
-  }
-  
-  try {
-    const url = `${HAGLUND_API_BASE}/ids?source=${source}&id=${id}&include=anilist,kitsu,myanimelist,imdb`;
-    const response = await fetch(url, {
-      cf: { cacheTtl: HAGLUND_CACHE_TTL, cacheEverything: true }
-    });
-    
-    if (!response.ok) {
-      throw new Error(`Haglund API error: ${response.status}`);
-    }
-    
-    const data = await response.json();
-    
-    // Normalize the response
-    const mappings = {
-      anilist: data.anilist ? parseInt(data.anilist) : null,
-      mal: data.myanimelist ? parseInt(data.myanimelist) : null,
-      kitsu: data.kitsu ? parseInt(data.kitsu) : null,
-      imdb: data.imdb || null
-    };
-    
-    // Cache the result (in-memory + KV with 7d TTL)
-    haglundIdCache.set(cacheKey, mappings);
-    edgeCachePut(kvKey, mappings, KV_TTL.HAGLUND);
-    
-    return mappings;
-  } catch (error) {
-    console.error(`[Haglund] Error fetching ID mappings for ${source}:${id}:`, error.message);
-    return { anilist: null, mal: null, kitsu: null, imdb: null };
-  }
-}
-
-/**
- * Get ID mappings from IMDB ID (handles multi-season anime)
- * @param {string} imdbId - The IMDB ID (e.g., "tt12343534")
- * @param {number} season - Optional season number for multi-season anime
- * @returns {Promise<Object>} Object with mapped IDs
- */
-async function getIdMappingsFromImdb(imdbId, season = null) {
-  const cacheKey = season ? `imdb:${imdbId}:${season}` : `imdb:${imdbId}`;
-  
-  // Check in-memory cache first
-  if (haglundIdCache.has(cacheKey)) {
-    return haglundIdCache.get(cacheKey);
-  }
-
-  // Check KV cache (persists across worker instance recyclings, 7d TTL)
-  const kvKey = `hl:imdb:${cacheKey}`;
-  const kvCached = await edgeCacheGet(kvKey);
-  if (kvCached) {
-    haglundIdCache.set(cacheKey, kvCached);
-    return kvCached;
-  }
-  
-  try {
-    const url = `${HAGLUND_API_BASE}/imdb?id=${imdbId}&include=anilist,kitsu,myanimelist,imdb`;
-    const response = await fetch(url, {
-      cf: { cacheTtl: HAGLUND_CACHE_TTL, cacheEverything: true }
-    });
-    
-    if (!response.ok) {
-      throw new Error(`Haglund API error: ${response.status}`);
-    }
-    
-    const data = await response.json();
-    
-    // IMDB endpoint returns an array for multi-season anime
-    // Each element corresponds to a season
-    let seasonData;
-    if (Array.isArray(data)) {
-      if (season && data.length >= season) {
-        seasonData = data[season - 1]; // 0-indexed array
-      } else if (data.length > 0) {
-        seasonData = data[0]; // First season as fallback
-      }
-    } else {
-      seasonData = data;
-    }
-    
-    if (!seasonData) {
-      return { anilist: null, mal: null, kitsu: null, imdb: imdbId };
-    }
-    
-    const mappings = {
-      anilist: seasonData.anilist ? parseInt(seasonData.anilist) : null,
-      mal: seasonData.myanimelist ? parseInt(seasonData.myanimelist) : null,
-      kitsu: seasonData.kitsu ? parseInt(seasonData.kitsu) : null,
-      imdb: seasonData.imdb || imdbId
-    };
-    
-    // Cache the result (in-memory + KV with 7d TTL)
-    haglundIdCache.set(cacheKey, mappings);
-    edgeCachePut(kvKey, mappings, KV_TTL.HAGLUND);
-    
-    return mappings;
-  } catch (error) {
-    console.error(`[Haglund] Error fetching IMDB mappings for ${imdbId}:`, error.message);
-    return { anilist: null, mal: null, kitsu: null, imdb: imdbId };
-  }
-}
-
-// ===== PARENT SERIES DETECTION (AUTO) =====
-// Automatically detect if an anime is a sequel and find the parent series
-// Uses AniList relations API to traverse the prequel chain
-
-// Cache for parent MAL ID lookups (separate from main ID cache)
-const parentMalIdCache = new Map(); // malId -> parentMalId or null
-
-/**
- * Find the parent (root) series MAL ID for a given anime
- * Traverses the prequel chain using AniList relations API
- * @param {number} malId - The MAL ID to find parent for
- * @param {number} anilistId - Optional AniList ID (faster if available)
- * @returns {Promise<number|null>} The root parent MAL ID, or null if this is already the root
- */
-async function findParentMalId(malId, anilistId = null) {
-  // Check manual mapping first (for edge cases or overrides)
-  if (MAL_SEASON_TO_PARENT[malId]) {
-    return MAL_SEASON_TO_PARENT[malId];
-  }
-  
-  // Check cache
-  if (parentMalIdCache.has(malId)) {
-    return parentMalIdCache.get(malId);
-  }
-  
-  // Limit cache size
-  if (parentMalIdCache.size > 500) {
-    const entries = Array.from(parentMalIdCache.entries());
-    entries.slice(0, 250).forEach(([key]) => parentMalIdCache.delete(key));
-  }
-  
-  try {
-    // Get AniList ID if not provided
-    if (!anilistId) {
-      const mappings = await getIdMappings(malId, 'mal');
-      anilistId = mappings?.anilist;
-    }
-    
-    if (!anilistId) {
-      parentMalIdCache.set(malId, null);
-      return null;
-    }
-    
-    // Query AniList for relations
-    const query = `
-      query ($id: Int) {
-        Media(id: $id, type: ANIME) {
-          id
-          idMal
-          relations {
-            edges {
-              relationType
-              node {
-                id
-                idMal
-                type
-                format
-              }
-            }
-          }
-        }
-      }
-    `;
-    
-    const response = await fetch(ANILIST_API_BASE, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ query, variables: { id: anilistId } })
-    });
-    
-    if (!response.ok) {
-      console.log(`[ParentDetect] AniList API error: ${response.status}`);
-      parentMalIdCache.set(malId, null);
-      return null;
-    }
-    
-    const data = await response.json();
-    const relations = data?.data?.Media?.relations?.edges || [];
-    
-    // Look for PREQUEL or PARENT relation
-    const prequelRelation = relations.find(edge => 
-      (edge.relationType === 'PREQUEL' || edge.relationType === 'PARENT') &&
-      edge.node?.type === 'ANIME' &&
-      edge.node?.idMal
-    );
-    
-    if (prequelRelation) {
-      const prequelMalId = prequelRelation.node.idMal;
-      const prequelAnilistId = prequelRelation.node.id;
-      
-      // Recursively find the root parent (with depth limit to prevent infinite loops)
-      const recursiveParent = await findParentMalIdRecursive(prequelMalId, prequelAnilistId, 5);
-      const finalParent = recursiveParent || prequelMalId;
-      
-      parentMalIdCache.set(malId, finalParent);
-      console.log(`[ParentDetect] MAL:${malId} -> parent MAL:${finalParent}`);
-      return finalParent;
-    }
-    
-    // No prequel found - this is the root series
-    parentMalIdCache.set(malId, null);
-    return null;
-    
-  } catch (error) {
-    console.error(`[ParentDetect] Error finding parent for MAL:${malId}:`, error.message);
-    parentMalIdCache.set(malId, null);
-    return null;
-  }
-}
-
-/**
- * Recursive helper to find root parent with depth limit
- * @param {number} malId - Current MAL ID
- * @param {number} anilistId - Current AniList ID  
- * @param {number} depth - Remaining recursion depth
- * @returns {Promise<number|null>} Root parent MAL ID
- */
-async function findParentMalIdRecursive(malId, anilistId, depth) {
-  if (depth <= 0) return null;
-  
-  // Check manual mapping first
-  if (MAL_SEASON_TO_PARENT[malId]) {
-    return MAL_SEASON_TO_PARENT[malId];
-  }
-  
-  // Check cache
-  if (parentMalIdCache.has(malId)) {
-    const cached = parentMalIdCache.get(malId);
-    return cached !== null ? cached : null;
-  }
-  
-  try {
-    const query = `
-      query ($id: Int) {
-        Media(id: $id, type: ANIME) {
-          relations {
-            edges {
-              relationType
-              node {
-                id
-                idMal
-                type
-              }
-            }
-          }
-        }
-      }
-    `;
-    
-    const response = await fetch(ANILIST_API_BASE, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ query, variables: { id: anilistId } })
-    });
-    
-    if (!response.ok) return null;
-    
-    const data = await response.json();
-    const relations = data?.data?.Media?.relations?.edges || [];
-    
-    const prequelRelation = relations.find(edge => 
-      (edge.relationType === 'PREQUEL' || edge.relationType === 'PARENT') &&
-      edge.node?.type === 'ANIME' &&
-      edge.node?.idMal
-    );
-    
-    if (prequelRelation) {
-      return await findParentMalIdRecursive(
-        prequelRelation.node.idMal,
-        prequelRelation.node.id,
-        depth - 1
-      ) || prequelRelation.node.idMal;
-    }
-    
-    return null;
-  } catch (error) {
-    return null;
-  }
-}
-
-const PAGE_SIZE = 100;
-
-// Configure page HTML (embedded for serverless deployment)
+// ===== THE SETTINGS PAGE =====
 const CONFIGURE_HTML = `<!doctype html>
 <html lang="en">
 <head>
@@ -1017,7 +690,6 @@ const CONFIGURE_HTML = `<!doctype html>
                 <option value="movies_upcoming">Upcoming Movies</option>
               </optgroup>
               <optgroup id="anilistListsGroup" label="AniList Lists" style="display:none"></optgroup>
-              <optgroup id="malListsGroup" label="MAL Lists" style="display:none" disabled></optgroup>
             </select>
             <button class="btn btn-sm btn-outline" id="catalogClear" type="button">Reset</button>
           </div>
@@ -1083,7 +755,6 @@ const CONFIGURE_HTML = `<!doctype html>
       minRuntime: 0,
       // User lists from connected accounts
       anilistLists: [],
-      malLists: [],
       // Episode tracking
       watchDelay: 5,
       onlyListed: false
@@ -1135,7 +806,6 @@ const CONFIGURE_HTML = `<!doctype html>
     const CATALOG_NAMES = { trending: 'Trending Now', popular: 'Most Popular', top: 'Top Rated', season: 'Season Releases', airing: 'Currently Airing', movies: 'Top Rated Movies',
       movies_new: 'New Movies', movies_popular: 'Popular Movies', movies_upcoming: 'Upcoming Movies' };
     const anilistListsGroup = $('#anilistListsGroup');
-    const malListsGroup = $('#malListsGroup');
     
     showCountsEl.checked = state.showCounts !== false;
     excludeLongRunningEl.checked = state.excludeLongRunning === true;
@@ -1162,9 +832,8 @@ const CONFIGURE_HTML = `<!doctype html>
     // ===== CATALOG SELECTION (Choose Catalogs) =====
     function getCatalogName(key) {
       if (CATALOG_NAMES[key]) return CATALOG_NAMES[key];
-      // User list catalogs: al_listname or mal_listname
+      // AniList list catalogs: al_listname
       if (key.startsWith('al_')) return 'AniList: ' + key.slice(3).replace(/_/g, ' ');
-      if (key.startsWith('mal_')) return 'MAL: ' + key.slice(4).replace(/_/g, ' ');
       return key;
     }
     
@@ -1224,7 +893,6 @@ const CONFIGURE_HTML = `<!doctype html>
     function updateCatalogDropdownWithUserLists() {
       // Clear existing user list options
       anilistListsGroup.innerHTML = '';
-      malListsGroup.innerHTML = '';
       
       // Add AniList lists
       if (state.anilistLists && state.anilistLists.length > 0) {
@@ -1241,20 +909,6 @@ const CONFIGURE_HTML = `<!doctype html>
         });
       } else {
         anilistListsGroup.style.display = 'none';
-      }
-      
-      // Add MAL lists
-      if (state.malLists && state.malLists.length > 0) {
-        malListsGroup.style.display = '';
-        state.malLists.forEach(list => {
-          const opt = document.createElement('option');
-          opt.value = 'mal_' + list.name.replace(/\\s+/g, '_');
-          opt.textContent = list.name + (list.count ? ' (' + list.count + ')' : '');
-          opt.disabled = state.selectedCatalogs.includes(opt.value);
-          malListsGroup.appendChild(opt);
-        });
-      } else {
-        malListsGroup.style.display = 'none';
       }
     }
     
@@ -1404,7 +1058,7 @@ const CONFIGURE_HTML = `<!doctype html>
         const pending = wanted[w.id];
         const shown = pending ? pending.target : w.progress;
         const total = w.episodes ? ' / ' + w.episodes : '';
-        const saving = pending ? ' <span style="opacity:.6">saving</span>' : '';
+        const saving = pending && !pending.written ? ' <span style="opacity:.6">saving</span>' : '';
         const button = (step, label, sign) =>
           '<button type="button" class="btn btn-outline" data-adjust="' + w.id + '" data-step="' + step + '" aria-label="' + label + ': ' + escapeHtml(w.title) + '" style="padding:2px 12px;min-width:38px">' + sign + '</button>';
         return '<div style="display:flex;align-items:center;gap:10px;padding:6px 0;border-bottom:1px solid rgba(255,255,255,.06)">' +
@@ -1415,13 +1069,21 @@ const CONFIGURE_HTML = `<!doctype html>
       }).join('');
     }
 
-    // A count is confirmed once the server no longer has it waiting.
+    // A count the user set stays on screen until the list the server sends
+    // shows it too. The write reaches AniList first and the stored copy of
+    // the list a little later; dropping the number in between made it jump
+    // back to the old value for a minute.
     function settleWanted() {
       if (!account) return;
       const waiting = {};
       (account.adjusting || []).forEach(a => { waiting[a.mediaId] = true; });
       Object.keys(wanted).forEach(id => {
-        if (!waiting[id] && Date.now() - wanted[id].at > 4000) delete wanted[id];
+        const mine = wanted[id];
+        const show = (account.watching || []).find(w => String(w.id) === String(id));
+        const age = Date.now() - mine.at;
+        mine.written = !waiting[id] && age > 4000;
+        const agreed = show && show.progress === mine.target;
+        if ((mine.written && agreed) || age > 5 * 60000) delete wanted[id];
       });
     }
 
@@ -1748,10 +1410,6 @@ const CONFIGURE_HTML = `<!doctype html>
 </body>
 </html>`;
 
-// AllAnime API endpoint (direct integration, no separate worker)
-const ALLANIME_API = 'https://api.allanime.day/api';
-const ALLANIME_BASE = 'https://allanime.to';
-
 // ===== DATA CACHE (in-memory per worker instance) =====
 // Simple in-memory cache - each worker instance maintains its own cache
 // Combined with HTTP Cache-Control headers, this provides multi-layer caching:
@@ -1762,175 +1420,10 @@ let catalogCache = null;
 let filterOptionsCache = null;
 let cacheTimestamp = 0;
 
-// AllAnime search results cache (reduces API calls for repeated searches)
-const allAnimeSearchCache = new Map();
-const ALLANIME_SEARCH_CACHE_TTL = 300000; // 5 minutes
-const MAX_SEARCH_CACHE_SIZE = 100;
-
-// Helper to get/set AllAnime search cache
-function getCachedSearch(query) {
-  const cached = allAnimeSearchCache.get(query.toLowerCase());
-  if (cached && Date.now() - cached.time < ALLANIME_SEARCH_CACHE_TTL) {
-    return cached.data;
-  }
-  return null;
-}
-
-function setCachedSearch(query, data) {
-  // Limit cache size to prevent memory issues
-  if (allAnimeSearchCache.size >= MAX_SEARCH_CACHE_SIZE) {
-    const oldestKey = allAnimeSearchCache.keys().next().value;
-    allAnimeSearchCache.delete(oldestKey);
-  }
-  allAnimeSearchCache.set(query.toLowerCase(), { data, time: Date.now() });
-}
-
-// ===== ALLANIME API HELPERS =====
-
-// Build headers that mimic a real browser for AllAnime API
-function buildBrowserHeaders(referer = null) {
-  return {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-    'Accept': 'application/json, text/plain, */*',
-    'Accept-Language': 'en-US,en;q=0.9',
-    'Origin': ALLANIME_BASE,
-    'Referer': referer || ALLANIME_BASE,
-  };
-}
-
 // Strip HTML tags from text
 function stripHtml(html) {
   if (!html) return '';
   return html.replace(/<[^>]*>/g, '').trim();
-}
-
-/**
- * Search AllAnime for shows matching a query
- * Uses in-memory cache to reduce API calls
- */
-async function searchAllAnime(searchQuery, limit = 10) {
-  // Check in-memory cache first
-  const cacheKey = `${searchQuery}:${limit}`;
-  const cached = getCachedSearch(cacheKey);
-  if (cached) {
-    console.log(`AllAnime search cache hit: "${searchQuery}"`);
-    return cached;
-  }
-
-  // Check KV cache (persists across worker instance recyclings)
-  const kvKey = `aa:search:${cacheKey}`;
-  const kvCached = await edgeCacheGet(kvKey);
-  if (kvCached) {
-    console.log(`AllAnime search KV cache hit: "${searchQuery}"`);
-    setCachedSearch(cacheKey, kvCached);
-    return kvCached;
-  }
-
-  const query = `
-    query ($search: SearchInput!, $limit: Int, $page: Int, $translationType: VaildTranslationTypeEnumType, $countryOrigin: VaildCountryOriginEnumType) {
-      shows(search: $search, limit: $limit, page: $page, translationType: $translationType, countryOrigin: $countryOrigin) {
-        edges { _id name englishName nativeName type score status episodeCount malId aniListId }
-      }
-    }
-  `;
-
-  try {
-    const response = await fetch(ALLANIME_API, {
-      method: 'POST',
-      headers: { ...buildBrowserHeaders(), 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        query,
-        variables: {
-          search: { query: searchQuery, allowAdult: false, allowUnknown: false },
-          limit,
-          page: 1,
-          translationType: 'sub',
-          countryOrigin: 'JP',
-        },
-      }),
-    });
-
-    if (!response.ok) return [];
-    
-    const data = await response.json();
-    const shows = data?.data?.shows?.edges || [];
-    
-    const results = shows.map(show => ({
-      id: show._id,
-      title: show.englishName || show.name,
-      nativeTitle: show.nativeName,
-      type: show.type,
-      score: show.score,
-      malId: show.malId ? parseInt(show.malId) : null,
-      aniListId: show.aniListId ? parseInt(show.aniListId) : null,
-    }));
-    
-    // Cache the results (in-memory + KV with 6h TTL)
-    // Empty results get a short negative-cache entry so repeated misses
-    // don't re-hit the upstream API on every request
-    setCachedSearch(cacheKey, results);
-    edgeCachePut(kvKey, results, results.length > 0 ? KV_TTL.AA_SEARCH : KV_TTL.NEGATIVE);
-    return results;
-  } catch (e) {
-    console.error('AllAnime search error:', e.message);
-    return [];
-  }
-}
-// ===== ALLANIME SHOW DETAILS =====
-
-/**
- * Get full show details from AllAnime including available episodes
- */
-async function getAllAnimeShowDetails(showId) {
-  // Check KV cache first - show details (episode counts) change occasionally
-  const kvKey = `aa:details:${showId}`;
-  const cached = await edgeCacheGet(kvKey);
-  if (cached) {
-    return cached;
-  }
-
-  const query = `
-    query ($showId: String!) {
-      show(_id: $showId) {
-        _id
-        name
-        englishName
-        nativeName
-        description
-        type
-        status
-        score
-        episodeCount
-        thumbnail
-        banner
-        genres
-        studios
-        availableEpisodesDetail
-      }
-    }
-  `;
-
-  try {
-    const response = await fetch(ALLANIME_API, {
-      method: 'POST',
-      headers: { ...buildBrowserHeaders(), 'Content-Type': 'application/json' },
-      body: JSON.stringify({ query, variables: { showId } }),
-    });
-
-    if (!response.ok) return null;
-    
-    const data = await response.json();
-    const show = data?.data?.show || null;
-    
-    // Cache in KV (6 hour TTL - episode counts update as new episodes air)
-    if (show) {
-      edgeCachePut(kvKey, show, KV_TTL.AA_DETAILS);
-    }
-    return show;
-  } catch (e) {
-    console.error('AllAnime show details error:', e.message);
-    return null;
-  }
 }
 
 // ===== CINEMETA FALLBACK =====
@@ -1951,7 +1444,7 @@ async function fetchCinemetaMeta(imdbId, type = 'series') {
 
   try {
     const response = await fetch(`https://v3-cinemeta.strem.io/meta/${cinemetaType}/${imdbId}.json`, {
-      headers: buildBrowserHeaders()
+      headers: { Accept: 'application/json' }
     });
     
     if (!response.ok) return null;
@@ -1986,14 +1479,6 @@ async function fetchCinemetaMeta(imdbId, type = 'series') {
     console.error('Cinemeta fetch error:', e.message);
     return null;
   }
-}
-/**
- * Check if metadata is poor/incomplete and needs enrichment
- */
-function isMetadataIncomplete(meta) {
-  if (!meta) return true;
-  // Consider incomplete if missing poster or has very short/no description
-  return !meta.poster || !meta.description || meta.description.length < 20;
 }
 
 // ===== DATA FETCHING =====
@@ -2082,110 +1567,15 @@ async function fetchCatalogData() {
 
 // ===== HELPER FUNCTIONS =====
 
-// Get current anime season based on date
-function getCurrentSeason(date = new Date()) {
-  const month = date.getMonth() + 1; // 1-12
-  const year = date.getFullYear();
-  
-  let season;
-  if (month >= 1 && month <= 3) {
-    season = 'Winter';
-  } else if (month >= 4 && month <= 6) {
-    season = 'Spring';
-  } else if (month >= 7 && month <= 9) {
-    season = 'Summer';
-  } else {
-    season = 'Fall';
-  }
-  
-  return { year, season, display: `${year} - ${season}` };
-}
-
-// Check if a season is in the future
-function isFutureSeason(seasonYear, seasonName, currentSeason) {
-  const seasonOrder = { 'winter': 0, 'spring': 1, 'summer': 2, 'fall': 3 };
-  
-  if (seasonYear > currentSeason.year) return true;
-  if (seasonYear < currentSeason.year) return false;
-  
-  // Same year - compare season order
-  const currentOrder = seasonOrder[currentSeason.season.toLowerCase()];
-  const checkOrder = seasonOrder[seasonName.toLowerCase()];
-  
-  return checkOrder > currentOrder;
-}
-
-// Check if anime belongs to a future season
-function isUpcomingSeason(anime, currentSeason) {
-  if (!anime.year || !anime.season) return false;
-  return isFutureSeason(anime.year, anime.season, currentSeason);
-}
 
 function parseGenreFilter(genre) {
   if (!genre) return null;
   return genre.replace(/\s*\(\d+\)$/, '').trim();
 }
 
-function parseWeekdayFilter(weekday) {
-  if (!weekday) return null;
-  return weekday.replace(/\s*\(\d+\)$/, '').trim().toLowerCase();
-}
 
-function parseSeasonFilter(seasonValue) {
-  if (!seasonValue) return null;
-  const cleanValue = seasonValue.replace(/\s*\(\d+\)$/, '').trim();
-  const match = cleanValue.match(/^(\d{4})\s*-\s*(\w+)$/);
-  if (match) {
-    return { year: parseInt(match[1]), season: match[2].toLowerCase() };
-  }
-  return null;
-}
+// ===== STOCK CATALOG TABLES (hidden duplicates, non-anime, overrides) =====
 
-// ===== NSFW CONTENT FILTERING =====
-// Block hentai and adult content from appearing in catalogs
-// These IDs were detected using HentaiStream database matching
-const NSFW_BLOCKLIST = new Set([
-  // Detected via hentai detection script (hentai/borderline content)
-  'tt3140358',  // Nozoki Ana
-  'tt8819706',  // Kagaku na Yatsura
-  'tt0331810',  // 1+2=Paradise
-  'tt0295622',  // My My Mai
-  'tt3396174',  // Magical Kanan
-  'tt6096690',  // Seikimatsu Darling
-  'tt2263353',  // Kakyusei
-  'tt14642362', // Akahori's Heretical Hour
-  'tt3215348',  // Body Jack
-  'tt0251936',  // Pia Carrot
-  'tt13087006', // Bouken Shite mo Ii Koro
-  // MAL IDs from airing hentai
-  'tt5235870','mal-48755','mal-49944','mal-59407','mal-61232','mal-62328','mal-60494','mal-61790',
-  'mal-53204','mal-62315','mal-59185','mal-60553','mal-57044','mal-61599','mal-60784','mal-62689',
-  'mal-62406','mal-55003','mal-62316','mal-62380','mal-61764','mal-32587','mal-58891','mal-59840',
-  'mal-61694','mal-61628','mal-61935','mal-60351','mal-50622','mal-61164','mal-62921','mal-60980',
-  'mal-60720','mal-61538','mal-51088','mal-62578','mal-61788','mal-38817','mal-61936','mal-60470',
-  'mal-61353','mal-61583','mal-58890','mal-62339','mal-62369','mal-42141','mal-62353','mal-61165',
-  'mal-61789','mal-62314','mal-59697','mal-60495','mal-62106','mal-61911','mal-63096','mal-62897',
-  'mal-61166','mal-60642','mal-58122','mal-62537','mal-59173','mal-60857','mal-61539','mal-59404',
-  'mal-58123','mal-60044','mal-56154','mal-61937','mal-48392','mal-60147'
-]);
-
-// NSFW genres that should trigger filtering
-const NSFW_GENRES = new Set(['hentai', 'erotica', 'adult', '18+', 'r-18', 'r18', 'xxx', 'smut']);
-
-// Check if anime should be filtered as NSFW
-function isNSFWContent(anime) {
-  // Check blocklist
-  if (NSFW_BLOCKLIST.has(anime.id)) return true;
-  
-  // Check genres
-  if (anime.genres) {
-    for (const genre of anime.genres) {
-      if (NSFW_GENRES.has(genre.toLowerCase())) return true;
-    }
-  }
-  
-  return false;
-}
 
 function isSeriesType(anime) {
   if (anime.subtype === 'movie') return false;
@@ -2212,98 +1602,6 @@ const HIDDEN_DUPLICATE_ENTRIES = new Set([
   // Add more as needed
 ]);
 
-// Map standalone season entries to their parent series ID
-// When a season is ONGOING, the parent series should appear in Currently Airing
-const SEASON_TO_PARENT_MAP = {
-  // Jujutsu Kaisen (tt12343534)
-  'mal-57658': 'tt12343534',    // JJK: The Culling Game Part 1 → Jujutsu Kaisen
-  'tt36956670': 'tt12343534',   // JJK: Hidden Inventory → Jujutsu Kaisen
-  'tt14331144': 'tt12343534',   // JJK 0 → Jujutsu Kaisen
-  
-  // Frieren (tt22248376)
-  'mal-59978': 'tt22248376',    // Frieren 2nd Season → Frieren: Beyond Journey's End
-  
-  // Fire Force / Enen no Shouboutai (tt9308694)
-  'mal-51818': 'tt9308694',     // Fire Force Season 3 → Fire Force
-  'mal-59229': 'tt9308694',     // Fire Force Season 3 Part 2 → Fire Force
-  'mal-40956': 'tt9308694',     // Fire Force Season 2 → Fire Force
-  
-  // Demon Slayer (tt9335498)
-  'mal-59532': 'tt9335498',     // Infinity Castle Arc → Demon Slayer
-  
-  // My Hero Academia (tt5626028)
-  'mal-58951': 'tt5626028',     // Season 7 → MHA
-  
-  // Solo Leveling (tt21209876)
-  'mal-59693': 'tt21209876',    // Season 2 → Solo Leveling
-  
-  // Re:Zero (tt4940456)
-  'mal-54857': 'tt4940456',     // Season 3 → Re:Zero
-  'mal-59355': 'tt4940456',     // Season 3 Part 2 → Re:Zero
-  
-  // Mushoku Tensei (tt13293588)
-  'mal-62574': 'tt13293588',    // Season 3 → Mushoku Tensei
-  
-  // Dan Da Dan (tt27995594)
-  'mal-60807': 'tt27995594',    // Season 2 → Dan Da Dan
-};
-
-// Reverse map: parent ID → list of season IDs (for stream checking)
-const PARENT_TO_SEASONS_MAP = {
-  'tt12343534': ['mal-57658', 'tt36956670', 'tt14331144'],  // JJK seasons
-  'tt22248376': ['mal-59978'],  // Frieren seasons
-  'tt9308694': ['mal-51818', 'mal-59229', 'mal-40956'],  // Fire Force seasons
-  'tt9335498': ['mal-59532'],  // Demon Slayer seasons
-  'tt5626028': ['mal-58951'],  // MHA seasons
-  'tt21209876': ['mal-59693'],  // Solo Leveling seasons
-  'tt4940456': ['mal-54857', 'mal-59355'],  // Re:Zero seasons
-  'tt13293588': ['mal-62574'],  // Mushoku Tensei seasons
-  'tt27995594': ['mal-60807'],  // Dan Da Dan seasons
-};
-
-// Map parent ID → which season number is currently airing
-// Only this season will be streamable, older seasons redirect to Torrentio
-const PARENT_ONGOING_SEASON = {
-  'tt12343534': 3,  // JJK Season 3 (The Culling Game) is currently airing
-  'tt22248376': 2,  // Frieren Season 2 is currently airing
-  'tt9308694': 3,   // Fire Force Season 3 is currently airing
-  'tt21209876': 2,  // Solo Leveling Season 2 is currently airing
-  'tt4940456': 3,   // Re:Zero Season 3 is currently airing
-  'tt27995594': 2,  // Dan Da Dan Season 2 is currently airing
-};
-
-// Get all parent IDs that have an ongoing season
-function getParentsWithOngoingSeasons(catalogData) {
-  const ongoingParents = new Set();
-  for (const anime of catalogData) {
-    if (anime.status === 'ONGOING') {
-      const parentId = SEASON_TO_PARENT_MAP[anime.id];
-      if (parentId) {
-        ongoingParents.add(parentId);
-      }
-    }
-  }
-  return ongoingParents;
-}
-
-// Check if a parent series has any ongoing season in the catalog
-function parentHasOngoingSeason(parentId, catalogData) {
-  const seasonIds = PARENT_TO_SEASONS_MAP[parentId];
-  if (!seasonIds) return false;
-  
-  for (const seasonId of seasonIds) {
-    const season = catalogData.find(a => a.id === seasonId);
-    if (season && season.status === 'ONGOING') {
-      return true;
-    }
-  }
-  return false;
-}
-
-// Get the currently airing season number for a parent series
-function getOngoingSeasonNumber(parentId) {
-  return PARENT_ONGOING_SEASON[parentId] || null;
-}
 
 // Non-anime entries to filter from catalogs
 // These are Western animation, anime-inspired content, donghua (Chinese), or fan animations
@@ -2493,87 +1791,6 @@ function applyRpdbPoster(meta, rpdbApiKey) {
   return meta;
 }
 
-// MAL Season-to-Parent mapping: Manual fallback for edge cases
-// Auto-detection via AniList relations API is tried first (see findParentMalId)
-// This manual map handles cases where:
-// 1. AniList relations are missing or incorrect
-// 2. The parent is a different franchise entry (not direct prequel)
-// Format: { seasonMalId: parentMalId }
-const MAL_SEASON_TO_PARENT = {
-  // Fire Force (Enen no Shouboutai) - Parent: 38671
-  40956: 38671,   // Season 2
-  51818: 38671,   // Season 3
-  59229: 38671,   // Season 3 Part 2
-  
-  // Frieren (Sousou no Frieren) - Parent: 52991
-  59978: 52991,   // Season 2
-  
-  // Oshi no Ko - Parent: 52034
-  55791: 52034,   // Season 2
-  60058: 52034,   // Season 3
-  
-  // Jigokuraku (Hell's Paradise) - Parent: 46569
-  55825: 46569,   // Season 2
-  
-  // Vigilante: My Hero Academia - Parent: 60593
-  61942: 60593,   // Season 2
-  
-  // Fairy Tail - Parent: 6702
-  35972: 6702,    // Final Series
-  48040: 6702,    // Final Series 2
-  
-  // Jujutsu Kaisen - Parent: 38777 (main series with IMDB tt12343534)
-  48561: 38777,   // Season 2
-  51009: 38777,   // Season 2 Part 2
-  57658: 38777,   // The Culling Game Part 1 (Season 3)
-  59654: 38777,   // Hidden Inventory/Premature Death arc
-  
-  // Banished from Hero's Party - Parent: 44037
-  55719: 44037,   // Season 2
-  
-  // Dan Da Dan - Parent: 57334
-  60807: 57334,   // Season 2
-  
-  // My Hero Academia - Parent: 31964
-  33486: 31964,   // Season 2
-  36456: 31964,   // Season 3
-  38408: 31964,   // Season 4
-  48418: 31964,   // Season 5
-  52168: 31964,   // Season 6
-  58951: 31964,   // Season 7
-  
-  // One Punch Man - Parent: 30276
-  34134: 30276,   // Season 2
-  52026: 30276,   // Season 3
-  
-  // Demon Slayer - Parent: 38000
-  47778: 38000,   // Mugen Train Arc
-  51019: 38000,   // Entertainment District Arc
-  57884: 38000,   // Swordsmith Village Arc
-  57885: 38000,   // Hashira Training Arc
-  59532: 38000,   // Infinity Castle Arc
-  
-  // Mushoku Tensei - Parent: 39535
-  45576: 39535,   // Part 2
-  51179: 39535,   // Season 2
-  55888: 39535,   // Season 2 Part 2
-  62574: 39535,   // Season 3
-  
-  // Re:Zero - Parent: 31240
-  39587: 31240,   // Season 2
-  42203: 31240,   // Season 2 Part 2
-  54857: 31240,   // Season 3
-  59355: 31240,   // Season 3 Part 2
-  
-  // Attack on Titan - Parent: 16498
-  25777: 16498,   // Season 2
-  35760: 16498,   // Season 3
-  38524: 16498,   // Season 3 Part 2
-  40748: 16498,   // Final Season
-  48583: 16498,   // Final Season Part 2
-  51535: 16498,   // Final Season Part 3
-  54797: 16498,   // Final Season THE FINAL CHAPTERS
-};
 
 // Manual metadata overrides for anime with incomplete catalog data
 // V5 cleanup: Removed items NOT IN CATALOG, kept items that still need enhancements
@@ -2793,39 +2010,6 @@ function isNonAnime(anime) {
   return NON_ANIME_BLACKLIST.has(id);
 }
 
-// Filter out "deleted" placeholder entries from Kitsu
-function isDeletedEntry(anime) {
-  const name = (anime.name || '').toLowerCase().trim();
-  // Match "delete", "deleted", "deleteg", "deleteasv", etc.
-  return /^delete/i.test(name);
-}
-
-// Filter out recap episodes - these are summary/compilation episodes, not proper anime
-function isRecap(anime) {
-  const name = (anime.name || '').toLowerCase();
-  // Check for recap patterns in name
-  if (/\brecaps?\b/i.test(name)) return true;
-  // Also filter "digest" episodes (Japanese term for recaps)
-  if (/\bdigest\b/i.test(name) && anime.subtype === 'special') return true;
-  return false;
-}
-
-// Filter out music videos from main catalogs (keep in search)
-// Exception: Keep notable music video anime like Interstella5555, Shelter
-const NOTABLE_MUSIC_ANIME = new Set([
-  'tt0368667',  // Interstella5555
-  'tt6443118',  // Shelter
-  'tt1827378',  // Black★Rock Shooter (original MV that spawned anime)
-  'mal-937',    // On Your Mark (Ghibli)
-  'tt27551813', // Idol
-]);
-
-function isMusicVideo(anime) {
-  if (anime.subtype !== 'music') return false;
-  // Keep notable music anime
-  if (NOTABLE_MUSIC_ANIME.has(anime.id)) return false;
-  return true;
-}
 
 // Fix HTML entities in descriptions
 function decodeHtmlEntities(str) {
@@ -2844,71 +2028,6 @@ function decodeHtmlEntities(str) {
     .replace(/&#x([0-9a-fA-F]+);/g, (match, hex) => String.fromCharCode(parseInt(hex, 16)));
 }
 
-// Filter out OVA entries - these are often incomplete/broken in streaming
-// Keep only: TV series, movies, ONA (web series), and specials
-// Notable OVAs that should be kept (popular standalone OVAs with high ratings)
-const NOTABLE_OVA = new Set([
-  'tt0495212',  // Hellsing Ultimate
-  'tt0279077',  // FLCL
-  'tt0096633',  // Legend of the Galactic Heroes
-  'tt0248119',  // JoJo's Bizarre Adventure (1993)
-  'tt1992386',  // Black Lagoon: Roberta's Blood Trail
-  'tt4483100',  // Kidou Senshi Gundam: The Origin
-  'tt2496120',  // Space Battleship Yamato
-  'tt0315008',  // Shonan Junai Gumi!
-]);
-
-function isOVA(anime) {
-  if (anime.subtype !== 'OVA') return false;
-  // Keep notable OVAs
-  if (NOTABLE_OVA.has(anime.id)) return false;
-  return true;
-}
-
-// Check if anime should be filtered based on user's content origin preference
-// config.contentOrigins is an array of country codes (e.g., ['JP', 'KR'])
-// Empty array = no filtering (show all origins)
-function shouldExcludeByOrigin(anime, config) {
-  if (!config || !config.contentOrigins || config.contentOrigins.length === 0) return false;
-  const origin = (anime.countryOfOrigin || 'JP').toUpperCase();
-  const allowedOrigins = config.contentOrigins.map(o => o.toUpperCase());
-  return !allowedOrigins.includes(origin);
-}
-
-// Check if anime should be filtered based on minimum runtime preference
-// config.minRuntime is in minutes (0 = no filter)
-// Skips filtering for movies (which are naturally longer) and entries with no runtime data
-function shouldExcludeByRuntime(anime, config) {
-  if (!config || !config.minRuntime || config.minRuntime <= 0) return false;
-  // Don't filter movies - they're naturally long
-  if (anime.subtype === 'movie') return false;
-  let runtime = anime.runtime;
-  if (typeof runtime === 'string') {
-    const match = runtime.match(/(\d+)/);
-    runtime = match ? parseInt(match[1]) : 0;
-  }
-  if (typeof runtime !== 'number' || runtime === 0) return false; // Keep if no runtime data
-  return runtime < config.minRuntime;
-}
-
-// Combined user-preference-based filter (origin + runtime)
-function shouldExcludeByUserPrefs(anime, config) {
-  if (shouldExcludeByOrigin(anime, config)) return true;
-  if (shouldExcludeByRuntime(anime, config)) return true;
-  return false;
-}
-
-// Combined filter for catalog exclusions
-function shouldExcludeFromCatalog(anime) {
-  if (isHiddenDuplicate(anime)) return true;
-  if (isNonAnime(anime)) return true;
-  if (isRecap(anime)) return true;
-  if (isMusicVideo(anime)) return true;
-  if (isDeletedEntry(anime)) return true;
-  if (isOVA(anime)) return true;  // Filter out OVAs
-  if (isNSFWContent(anime)) return true;  // Filter out hentai/adult content
-  return false;
-}
 
 function isMovieType(anime) {
   if (anime.subtype === 'movie') return true;
@@ -3054,219 +2173,6 @@ function searchDatabase(catalogData, query, targetType = null) {
   return scored.map(s => s.anime);
 }
 
-// ===== CATALOG HANDLERS =====
-
-function handleTopRated(catalogData, genreFilter, config) {
-  let filtered = catalogData.filter(anime => isSeriesType(anime) && !shouldExcludeFromCatalog(anime) && !shouldExcludeByUserPrefs(anime, config));
-  
-  if (genreFilter) {
-    const genre = parseGenreFilter(genreFilter);
-    filtered = filtered.filter(anime => 
-      anime.genres && anime.genres.some(g => 
-        g.toLowerCase() === genre.toLowerCase()
-      )
-    );
-  }
-  
-  filtered.sort((a, b) => (b.rating || 0) - (a.rating || 0));
-  return filtered;
-}
-
-function handleSeasonReleases(catalogData, seasonFilter, config) {
-  let filtered = catalogData.filter(anime => isSeriesType(anime) && !shouldExcludeFromCatalog(anime) && !shouldExcludeByUserPrefs(anime, config));
-  
-  const currentSeason = getCurrentSeason();
-  
-  if (seasonFilter) {
-    const cleanFilter = seasonFilter.replace(/\s*\(\d+\)$/, '').trim();
-    
-    // Handle "Upcoming" filter - all future seasons
-    if (cleanFilter.toLowerCase() === 'upcoming') {
-      filtered = filtered.filter(anime => {
-        if (!anime.year || !anime.season) return false;
-        return isUpcomingSeason(anime, currentSeason);
-      });
-    } else {
-      // Handle specific season filter (e.g., "2026 - Winter")
-      const parsed = parseSeasonFilter(seasonFilter);
-      if (parsed) {
-        filtered = filtered.filter(anime => {
-          if (!anime.year) return false;
-          if (anime.year !== parsed.year) return false;
-          // Also check season matches if we have that data
-          if (anime.season && parsed.season) {
-            return anime.season.toLowerCase() === parsed.season.toLowerCase();
-          }
-          return true;
-        });
-      }
-    }
-  } else {
-    // No filter - show current season by default
-    filtered = filtered.filter(anime => {
-      if (!anime.year || !anime.season) return false;
-      return anime.year === currentSeason.year && 
-             anime.season.toLowerCase() === currentSeason.season.toLowerCase();
-    });
-  }
-  
-  // Sort by rating, with newer anime prioritized
-  filtered.sort((a, b) => {
-    // First by year (newer first)
-    if ((b.year || 0) !== (a.year || 0)) return (b.year || 0) - (a.year || 0);
-    // Then by rating
-    return (b.rating || 0) - (a.rating || 0);
-  });
-  return filtered;
-}
-
-/**
- * Handle the "Currently Airing" catalog
- * Uses pre-scraped broadcastDay data from catalog.json (updated via incremental-update.js)
- * @param {Array} catalogData - Full catalog data
- * @param {string} genreFilter - Optional weekday filter (e.g., "Monday", "Friday")
- * @param {Object} config - User configuration
- * @returns {Array} Filtered and sorted anime list
- */
-function handleAiring(catalogData, genreFilter, config) {
-  // Debug: Check if MAL-only anime exist in catalog
-  const malOnlyIds = ['mal-59978', 'mal-53876', 'mal-62804'];
-  malOnlyIds.forEach(id => {
-    const anime = catalogData.find(a => a.id === id);
-    if (anime) {
-      console.log(`[handleAiring DEBUG] ${id} exists in catalog: ${anime.name}, status=${anime.status}, broadcastDay=${anime.broadcastDay}`);
-    } else {
-      console.log(`[handleAiring DEBUG] ${id} NOT FOUND in catalog`);
-    }
-  });
-  
-  // Get parent series that have ongoing seasons (e.g., JJK main entry when S3 is airing)
-  const parentsWithOngoingSeasons = getParentsWithOngoingSeasons(catalogData);
-  
-  // Build a map of parent ID → ongoing season's broadcast day
-  // This allows us to show the correct broadcast day for parent series
-  const parentBroadcastDays = {};
-  for (const anime of catalogData) {
-    if (anime.status === 'ONGOING') {
-      const parentId = SEASON_TO_PARENT_MAP[anime.id];
-      if (parentId && anime.broadcastDay) {
-        parentBroadcastDays[parentId] = anime.broadcastDay;
-      }
-    }
-  }
-  
-  // Debug: Count before filtering
-  const ongoingCount = catalogData.filter(a => a.status === 'ONGOING').length;
-  const ongoingFriday = catalogData.filter(a => a.status === 'ONGOING' && a.broadcastDay === 'Friday');
-  console.log(`[handleAiring] Total ONGOING: ${ongoingCount}, ONGOING Friday: ${ongoingFriday.length}`);
-  ongoingFriday.forEach(a => {
-    const seriesType = isSeriesType(a);
-    const excluded = shouldExcludeFromCatalog(a);
-    console.log(`[handleAiring] ${a.name} (${a.id}): isSeriesType=${seriesType}, shouldExclude=${excluded}`);
-  });
-  
-  // Include anime that are either:
-  // 1. Directly marked as ONGOING in our catalog
-  // 2. Parent series that have an ongoing season (even if parent is marked FINISHED)
-  let filtered = catalogData.filter(anime => {
-    if (!isSeriesType(anime) || shouldExcludeFromCatalog(anime) || shouldExcludeByUserPrefs(anime, config)) {
-      // Debug: Log rejection reasons for MAL anime
-      if (anime.id && anime.id.startsWith('mal-')) {
-        console.log(`[handleAiring REJECTED] ${anime.id}: isSeriesType=${isSeriesType(anime)}, shouldExclude=${shouldExcludeFromCatalog(anime)}`);
-      }
-      return false;
-    }
-    // Include if directly ONGOING or parent with ongoing season
-    const isOngoing = anime.status === 'ONGOING' || parentsWithOngoingSeasons.has(anime.id);
-    return isOngoing;
-  });
-  
-  console.log(`[handleAiring] After initial filter: ${filtered.length} anime`);
-  
-  // For anime, enhance broadcast day information for parent series
-  filtered = filtered.map(anime => {
-    // Inherit broadcast day from ongoing season for parent series
-    if (parentsWithOngoingSeasons.has(anime.id) && parentBroadcastDays[anime.id] && !anime.broadcastDay) {
-      return { ...anime, broadcastDay: parentBroadcastDays[anime.id] };
-    }
-    return anime;
-  });
-  
-  // Apply exclude long-running filter ONLY if explicitly enabled
-  // By default, long-running anime like Detective Conan ARE included
-  if (config.excludeLongRunning === true) {
-    const currentYear = new Date().getFullYear();
-    filtered = filtered.filter(anime => {
-      const year = anime.year || currentYear;
-      const episodeCount = anime.episodes || null;
-      
-      // If anime started more than 10 years ago and we don't have episode data,
-      // assume it's long-running (safer to exclude than include)
-      if (year < currentYear - 10 && episodeCount === null) {
-        return false;
-      }
-      
-      // If we have episode data, use it
-      if (episodeCount !== null) {
-        return episodeCount < 100;
-      }
-      
-      // For recent anime without episode data, include them
-      return true;
-    });
-    console.log(`[handleAiring] After excludeLongRunning filter: ${filtered.length} anime`);
-  }
-  
-  // Filter by weekday if specified
-  if (genreFilter) {
-    const weekday = parseWeekdayFilter(genreFilter);
-    if (weekday) {
-      const beforeCount = filtered.length;
-      filtered = filtered.filter(anime => 
-        anime.broadcastDay && anime.broadcastDay.toLowerCase() === weekday
-      );
-      console.log(`[handleAiring] After weekday filter (${weekday}): ${filtered.length} anime (from ${beforeCount})`);
-      filtered.forEach(a => console.log(`[handleAiring] Final: ${a.name} (${a.id})`));
-    }
-  }
-  
-  filtered.sort((a, b) => (b.rating || 0) - (a.rating || 0));
-  return filtered;
-}
-
-function handleMovies(catalogData, genreFilter, config) {
-  let filtered = catalogData.filter(anime => isMovieType(anime) && !shouldExcludeFromCatalog(anime) && !shouldExcludeByUserPrefs(anime, config));
-  
-  if (genreFilter) {
-    const cleanFilter = parseGenreFilter(genreFilter);
-    
-    if (cleanFilter === 'Upcoming') {
-      filtered = filtered.filter(anime => anime.status !== 'FINISHED');
-      filtered.sort((a, b) => (b.year || 0) - (a.year || 0));
-    } else if (cleanFilter === 'New Releases') {
-      const currentYear = new Date().getFullYear();
-      filtered = filtered.filter(anime => 
-        anime.year >= currentYear - 1 && anime.status === 'FINISHED'
-      );
-      filtered.sort((a, b) => {
-        if (a.year !== b.year) return (b.year || 0) - (a.year || 0);
-        return (b.rating || 0) - (a.rating || 0);
-      });
-    } else {
-      filtered = filtered.filter(anime => 
-        anime.genres && anime.genres.some(g => 
-          g.toLowerCase() === cleanFilter.toLowerCase()
-        )
-      );
-      filtered.sort((a, b) => (b.rating || 0) - (a.rating || 0));
-    }
-  } else {
-    filtered.sort((a, b) => (b.rating || 0) - (a.rating || 0));
-  }
-  
-  return filtered;
-}
-
 // ===== THE ADDON'S OWN ROWS (from AniList, lib/rows.js) =====
 
 /**
@@ -3361,223 +2267,6 @@ function searchOwnRows(rows, query, targetType) {
   return rowMetas(scored.map(x => x.entry), { byId: rows.byId });
 }
 
-/**
- * Handle MAL user list catalog
- * Fetches user's anime list from MyAnimeList and matches to local catalog
- * @param {string} listName - The name of the MAL list (e.g., "Watching", "Completed")
- * @param {Object} config - User configuration with malToken
- * @param {Array} catalogData - Full catalog data for matching
- * @returns {Array} Matched anime from user's list
- */
-async function handleMalCatalog(listName, config, catalogData) {
-  if (!config.malToken) {
-    console.log('[MAL Catalog] No token configured');
-    return [];
-  }
-  
-  try {
-    // Map list names to MAL status
-    const statusMap = {
-      'Watching': 'watching',
-      'Completed': 'completed',
-      'On Hold': 'on_hold',
-      'Dropped': 'dropped',
-      'Plan to Watch': 'plan_to_watch'
-    };
-    
-    // Also handle URL-encoded versions
-    const decodedListName = decodeURIComponent(listName.replace(/_/g, ' '));
-    const status = statusMap[listName] || statusMap[decodedListName];
-    
-    if (!status) {
-      console.log('[MAL Catalog] Unknown list name: ' + listName);
-      return [];
-    }
-    
-    // Fetch user's anime list from MAL
-    console.log('[MAL Catalog] Fetching list "' + listName + '" (status: ' + status + ')...');
-    const resp = await fetch('https://api.myanimelist.net/v2/users/@me/animelist?status=' + status + '&limit=1000&fields=id,title,main_picture', {
-      headers: {
-        'Authorization': 'Bearer ' + config.malToken,
-        'Accept': 'application/json'
-      }
-    });
-    
-    if (!resp.ok) {
-      const statusText = resp.statusText || 'Unknown';
-      console.log('[MAL Catalog] HTTP error getting list:', resp.status, statusText);
-      
-      // Log specific error info for common issues
-      if (resp.status === 401) {
-        console.log('[MAL Catalog] Token appears to be invalid or expired');
-      } else if (resp.status === 403) {
-        console.log('[MAL Catalog] Access forbidden - token may have insufficient permissions');
-      }
-      
-      return [];
-    }
-    
-    const data = await resp.json();
-    
-    // Check for error response
-    if (data?.error) {
-      console.log('[MAL Catalog] API error:', data.error, data.message || '');
-      return [];
-    }
-    
-    const entries = data?.data || [];
-    
-    console.log('[MAL Catalog] Found ' + entries.length + ' entries in list "' + listName + '"');
-    
-    // Match to catalog by MAL ID (catalog uses mal_id field)
-    const results = [];
-    const unmatchedEntries = [];
-    const pendingAutoDetect = [];
-    
-    for (const entry of entries) {
-      const malId = entry.node?.id;
-      const malIdStr = String(malId);
-      const node = entry.node || {};
-      
-      // Try to find in catalog - catalog uses mal_id field (with underscore)
-      let match = catalogData.find(a => 
-        a.mal_id == malId ||  // Loose equality to handle number/string mismatch
-        String(a.mal_id) === malIdStr ||
-        a.id === 'mal-' + malIdStr
-      );
-      
-      // If no direct match, try to find parent series via season mapping (manual first)
-      if (!match) {
-        const parentMalId = MAL_SEASON_TO_PARENT[malId];
-        if (parentMalId) {
-          match = catalogData.find(a => a.mal_id == parentMalId);
-          if (match) {
-            console.log('[MAL Catalog] Mapped season ' + malId + ' (' + (node.title || 'Unknown') + ') to parent ' + parentMalId + ' (' + match.name + ') [manual]');
-          }
-        }
-      }
-      
-      if (match) {
-        // Avoid duplicates if multiple seasons map to same parent
-        if (!results.some(r => r.id === match.id)) {
-          results.push(match);
-        }
-      } else if (malId) {
-        pendingAutoDetect.push({ malId, title: node.title || 'Unknown' });
-      } else {
-        unmatchedEntries.push({ malId, title: node.title || 'Unknown' });
-      }
-    }
-    
-    // Try auto-detection for unmatched entries (limit to 10 to avoid API spam)
-    const autoDetectBatch = pendingAutoDetect.slice(0, 10);
-    for (const entry of autoDetectBatch) {
-      try {
-        const parentMalId = await findParentMalId(entry.malId);
-        if (parentMalId) {
-          const match = catalogData.find(a => a.mal_id == parentMalId);
-          if (match && !results.some(r => r.id === match.id)) {
-            results.push(match);
-            console.log('[MAL Catalog] Mapped season ' + entry.malId + ' (' + entry.title + ') to parent ' + parentMalId + ' (' + match.name + ') [auto]');
-            continue;
-          }
-        }
-      } catch (e) {
-        // Auto-detect failed
-      }
-      unmatchedEntries.push(entry);
-    }
-    
-    // Add remaining unprocessed entries to unmatched
-    unmatchedEntries.push(...pendingAutoDetect.slice(10));
-    
-    console.log('[MAL Catalog] Matched ' + results.length + '/' + entries.length + ' anime to catalog');
-    if (unmatchedEntries.length > 0 && unmatchedEntries.length <= 10) {
-      console.log('[MAL Catalog] Unmatched:', unmatchedEntries.map(u => `${u.title} (MAL:${u.malId})`).join(', '));
-    } else if (unmatchedEntries.length > 10) {
-      console.log('[MAL Catalog] ' + unmatchedEntries.length + ' unmatched anime (not in catalog)');
-    }
-    return results;
-    
-  } catch (err) {
-    console.error('[MAL Catalog] Error:', err.message);
-    return [];
-  }
-}
-
-// Generate season options dynamically based on current date
-// Shows current season first, then past seasons, with "Upcoming" for all future
-function generateSeasonOptions(filterOptions, currentSeason, showCounts, catalogData) {
-  const seasonOrder = ['winter', 'spring', 'summer', 'fall'];
-  const options = [];
-  
-  // Count anime per season if we have catalog data
-  const seasonCounts = {};
-  let upcomingCount = 0;
-  
-  if (catalogData && showCounts) {
-    for (const anime of catalogData) {
-      if (!anime.year || !anime.season) continue;
-      if (!isSeriesType(anime) || isHiddenDuplicate(anime) || isNonAnime(anime)) continue;
-      
-      if (isUpcomingSeason(anime, currentSeason)) {
-        upcomingCount++;
-      } else {
-        // Normalize season to title case for consistent counting
-        const normalizedSeason = anime.season.charAt(0).toUpperCase() + anime.season.slice(1).toLowerCase();
-        const key = `${anime.year} - ${normalizedSeason}`;
-        seasonCounts[key] = (seasonCounts[key] || 0) + 1;
-      }
-    }
-  }
-  
-  // Add "Upcoming" FIRST at the top of the list
-  if (showCounts) {
-    options.push(`Upcoming (${upcomingCount})`);
-  } else {
-    options.push('Upcoming');
-  }
-  
-  // Add current season
-  const currentKey = `${currentSeason.year} - ${currentSeason.season}`;
-  if (showCounts && seasonCounts[currentKey]) {
-    options.push(`${currentKey} (${seasonCounts[currentKey]})`);
-  } else if (showCounts) {
-    options.push(`${currentKey} (0)`);
-  } else {
-    options.push(currentKey);
-  }
-  
-  // Add past seasons (go back through recent years)
-  const pastSeasons = [];
-  let year = currentSeason.year;
-  let seasonIdx = seasonOrder.indexOf(currentSeason.season.toLowerCase());
-  
-  // Go back through past seasons (up to 20 entries)
-  for (let i = 0; i < 20; i++) {
-    seasonIdx--;
-    if (seasonIdx < 0) {
-      seasonIdx = 3; // Fall
-      year--;
-    }
-    
-    const seasonName = seasonOrder[seasonIdx].charAt(0).toUpperCase() + seasonOrder[seasonIdx].slice(1);
-    const key = `${year} - ${seasonName}`;
-    const count = seasonCounts[key] || 0;
-    
-    if (count > 0 || year >= currentSeason.year - 2) {
-      if (showCounts) {
-        pastSeasons.push(`${key} (${count})`);
-      } else {
-        pastSeasons.push(key);
-      }
-    }
-  }
-  
-  options.push(...pastSeasons);
-  
-  return options;
-}
 
 // ===== MANIFEST =====
 
@@ -3593,78 +2282,21 @@ function pictureResponse(name, base64) {
   });
 }
 
-function getManifest(filterOptions, showCounts = true, catalogData = null, selectedCatalogs = ['top', 'season', 'airing', 'movies'], config = {}, origin = '', rows = null) {
-  // Safely filter genre options - handle non-string items gracefully
-  let genreOptions = [];
-  if (showCounts && filterOptions.genres?.withCounts) {
-    genreOptions = filterOptions.genres.withCounts
-      .filter(g => typeof g === 'string' && !g.toLowerCase().startsWith('animation'));
-  } else if (filterOptions.genres?.list) {
-    genreOptions = filterOptions.genres.list
-      .filter(g => typeof g === 'string' && g.toLowerCase() !== 'animation');
-  }
-  
-  // Generate dynamic season options based on current date
-  // Shows: Current season + past seasons, with "Upcoming" for all future seasons
-  const currentSeason = getCurrentSeason();
-  let seasonOptions = generateSeasonOptions(filterOptions, currentSeason, showCounts, catalogData);
-  
-  // Recalculate weekday counts if excludeLongRunning is enabled
-  let weekdayOptions;
-  if (showCounts && config.excludeLongRunning && catalogData) {
-    // Recalculate counts excluding long-running anime
-    const weekdayCounts = {};
-    const currentYear = new Date().getFullYear();
-    
-    for (const anime of catalogData) {
-      if (!anime.broadcastDay || anime.status !== 'ONGOING') continue;
-      if (!isSeriesType(anime) || shouldExcludeFromCatalog(anime) || shouldExcludeByUserPrefs(anime, config)) continue;
-      
-      // Apply the same long-running filter logic as in handleAiring
-      const year = anime.year || currentYear;
-      const episodeCount = anime.episodes || null;
-      
-      // Skip long-running anime
-      if (year < currentYear - 10 && episodeCount === null) continue;
-      if (episodeCount !== null && episodeCount >= 100) continue;
-      
-      const day = anime.broadcastDay;
-      weekdayCounts[day] = (weekdayCounts[day] || 0) + 1;
-    }
-    
-    // Format as "Day (count)"
-    const weekdays = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
-    weekdayOptions = weekdays
-      .filter(day => weekdayCounts[day] > 0)
-      .map(day => `${day} (${weekdayCounts[day]})`);
-  } else {
-    weekdayOptions = showCounts && filterOptions.weekdays?.withCounts 
-      ? filterOptions.weekdays.withCounts.filter(w => typeof w === 'string')
-      : (filterOptions.weekdays?.list || []).filter(w => typeof w === 'string');
-  }
-  
-  // Safely build movie options
-  let movieOptions = ['Upcoming', 'New Releases'];
-  if (showCounts && filterOptions.movieGenres?.withCounts) {
-    movieOptions = ['Upcoming', 'New Releases', 
-      ...filterOptions.movieGenres.withCounts.filter(g => typeof g === 'string' && !g.toLowerCase().startsWith('animation'))
-    ];
-  } else if (filterOptions.movieGenres?.list) {
-    movieOptions = ['Upcoming', 'New Releases',
-      ...(filterOptions.movieGenres.list || []).filter(g => typeof g === 'string' && g.toLowerCase() !== 'animation')
-    ];
-  }
+function getManifest(config = {}, origin = '', rows = null) {
+  const showCounts = config.showCounts !== false;
+  const selectedCatalogs = config.selectedCatalogs && config.selectedCatalogs.length
+    ? config.selectedCatalogs
+    : ['top', 'season', 'airing', 'movies'];
 
-  // With the rows file from AniList, the filters offered are the ones it can
-  // answer: its own genres and the seasons it holds.
-  let popularOptions = genreOptions;
-  if (rows) {
-    genreOptions = genreOptionsFor(rows.series, showCounts);
-    popularOptions = genreOptions;
-    seasonOptions = seasonOptionsFor(rows.series, new Date(), showCounts);
-    weekdayOptions = [AIRING_SOONEST, ...genreOptionsFor(rows.series.filter(e => e.status === 'RELEASING'), showCounts)];
-    movieOptions = genreOptionsFor(rows.films, showCounts);
-  }
+  // The filters a row offers are the ones the rows file can answer: its own
+  // genres and the seasons it holds. Without the file there are none.
+  const series = rows ? rows.series : [];
+  const films = rows ? rows.films : [];
+  const genreOptions = genreOptionsFor(series, showCounts);
+  const popularOptions = genreOptions;
+  const seasonOptions = seasonOptionsFor(series, new Date(), showCounts);
+  const weekdayOptions = [AIRING_SOONEST, ...genreOptionsFor(series.filter(e => e.status === 'RELEASING'), showCounts)];
+  const movieOptions = genreOptionsFor(films, showCounts);
 
   // Build catalog list, filtering out hidden catalogs
   const allCatalogs = [
@@ -3763,14 +2395,6 @@ function getManifest(filterOptions, showCounts = true, catalogData = null, selec
         key: catalogKey,
         extra: [{ name: 'skip', isRequired: false }]
       });
-    } else if (catalogKey.startsWith('mal_')) {
-      visibleCatalogs.push({
-        id: 'anime-mal-' + catalogKey.slice(4),
-        type: 'anime',
-        name: 'MAL: ' + catalogKey.slice(4).replace(/_/g, ' '),
-        key: catalogKey,
-        extra: [{ name: 'skip', isRequired: false }]
-      });
     }
   }
   if (visibleCatalogs.length === 0) {
@@ -3844,253 +2468,80 @@ function getManifest(filterOptions, showCounts = true, catalogData = null, selec
  * This function is designed to be bulletproof - any malformed input returns defaults.
  */
 function parseConfig(configStr) {
-  // Default config - returned if anything goes wrong
-  const defaultConfig = { 
-    excludeLongRunning: false, 
-    showCounts: true, 
+  const config = {
+    excludeLongRunning: false,
+    showCounts: true,
     selectedCatalogs: ['top', 'season', 'airing', 'movies'],
-    anilistToken: '', 
-    malToken: '', 
     userId: '',
-    debridProvider: '',
-    debridApiKey: '',
-    streamMode: 'both',
-    enableAllAnime: true,
-    preferRaw: false,
-    subtitleLanguages: ['en', 'ja'],
-    subdlApiKey: '',
     rpdbApiKey: '',
-    torrentPrefs: [], // e.g. ['q_1080', 'q_720', 'a_sub', 'n_3']
-    contentOrigins: [], // e.g. ['JP', 'KR'] - empty = all origins
-    minRuntime: 0, // minimum episode runtime in minutes (0 = no filter)
-    watchDelayMinutes: 5, // wait this long after playback starts before updating AniList
-    onlyListed: false // only update shows that are already on the AniList list
+    contentOrigins: [],        // e.g. ['JP', 'KR']; empty = every origin
+    minRuntime: 0,             // minimum episode length in minutes (0 = no filter)
+    watchDelayMinutes: 5,      // wait this long after playback starts before updating AniList
+    onlyListed: false          // only update shows that are already on the AniList list
   };
-  
-  // Early return for empty/null/undefined
-  if (!configStr || typeof configStr !== 'string' || configStr.trim() === '') {
-    return defaultConfig;
-  }
-  
-  // Clone default config to avoid mutations
-  const config = { ...defaultConfig };
-  
+  if (!configStr || typeof configStr !== 'string' || configStr.trim() === '') return config;
+
+  let decoded;
   try {
-    // Safely decode URI component
-    let decodedConfigStr;
-    try {
-      decodedConfigStr = decodeURIComponent(configStr);
-    } catch (decodeError) {
-      console.error(`[Config] Failed to decode config string: ${configStr}`);
-      return config;
-    }
-    
-    const lowerConfigStr = decodedConfigStr.toLowerCase();
-    
-    // Check for flag presence in the string
-    if (lowerConfigStr.includes('nolongrunning') || lowerConfigStr.includes('excludelongrunning')) {
-    config.excludeLongRunning = true;
+    decoded = decodeURIComponent(configStr);
+  } catch {
+    console.error(`[Config] Could not decode the config string: ${configStr}`);
+    return config;
   }
-  
-  // Support both 'nocounts' and 'hidecounts' (Cloudflare blocks 'nocounts' in URL paths)
-  if (lowerConfigStr.includes('nocounts') || lowerConfigStr.includes('hidecounts')) {
-    config.showCounts = false;
-  }
-  
-  // Pre-extract sc= value BEFORE general parsing (since it contains underscores like mal_Watching)
-  const scMatch = decodedConfigStr.match(/\bsc=([^&|]+)/i);
-  if (scMatch) {
-    config.selectedCatalogs = scMatch[1].split(',')
-      .map(c => c.trim())
-      .filter(c => c.length > 0);
-  }
-  
-  // Pre-extract uid= value BEFORE general parsing (since it contains underscores like al_7671660)
-  const uidMatch = decodedConfigStr.match(/\buid=([^&|]+)/i);
-  if (uidMatch) {
-    config.userId = decodeURIComponent(uidMatch[1]);
-  }
-  
-  // Pre-extract dk= (debrid key) - can contain dashes and special chars
-  const dkMatch = decodedConfigStr.match(/\bdk=([^&|]+)/i);
-  if (dkMatch) {
-    config.debridApiKey = decodeURIComponent(dkMatch[1]);
-  }
-  
-  // Pre-extract sk= (SubDL key) - can contain dashes and special chars
-  const skMatch = decodedConfigStr.match(/\bsk=([^&|]+)/i);
-  if (skMatch) {
-    config.subdlApiKey = decodeURIComponent(skMatch[1]);
-  }
-  
-  // Pre-extract rp= (RPDB key) - can contain dashes and special chars
-  const rpMatch = decodedConfigStr.match(/\brp=([^&|]+)/i);
-  if (rpMatch) {
-    config.rpdbApiKey = decodeURIComponent(rpMatch[1]);
-  }
-  
-  // Pre-extract tp= (torrent preferences) - comma-separated values like q_1080,a_sub
-  const tpMatch = decodedConfigStr.match(/\btp=([^&|]+)/i);
-  if (tpMatch) {
-    config.torrentPrefs = tpMatch[1].split(',')
-      .map(p => p.trim())
-      .filter(p => p.length > 0);
-  }
-  
-  // Parse key-value pairs (use original string to preserve case for API keys)
-  // Split only on | and & (not . which appears in API keys)
-  const params = decodedConfigStr.split(/[|&]/);
-  for (const param of params) {
-    // Split on first = only to preserve values with = in them
-    const eqIndex = param.indexOf('=');
-    if (eqIndex === -1) continue;
-    const rawKey = param.substring(0, eqIndex);
-    const value = param.substring(eqIndex + 1);
-    const key = rawKey.toLowerCase(); // Key is case-insensitive
-    
+  const lower = decoded.toLowerCase();
+
+  // Flags, with or without "=1"
+  if (lower.includes('nolongrunning') || lower.includes('excludelongrunning')) config.excludeLongRunning = true;
+  // 'hidecounts' as well as 'nocounts': Cloudflare blocks 'nocounts' in URL paths
+  if (lower.includes('nocounts') || lower.includes('hidecounts')) config.showCounts = false;
+
+  // Values that may hold characters the general split below would mangle
+  const pick = name => {
+    const match = decoded.match(new RegExp('\\b' + name + '=([^&|]+)', 'i'));
+    return match ? match[1] : null;
+  };
+  const sc = pick('sc');
+  if (sc) config.selectedCatalogs = sc.split(',').map(c => c.trim()).filter(c => c.length > 0);
+  const uid = pick('uid');
+  if (uid) config.userId = safeDecode(uid);
+  const rp = pick('rp');
+  if (rp) config.rpdbApiKey = safeDecode(rp);
+
+  // The rest: key=value pairs joined by | (or & in older links). Keys this
+  // addon no longer has (streaming, MyAnimeList) are simply ignored.
+  for (const param of decoded.split(/[|&]/)) {
+    const eq = param.indexOf('=');
+    if (eq === -1) continue;
+    const key = param.slice(0, eq).toLowerCase();
+    const value = param.slice(eq + 1);
+
     if (key === 'showcounts') {
-      const lv = value.toLowerCase();
-      config.showCounts = lv !== '0' && lv !== 'false';
+      const v = value.toLowerCase();
+      config.showCounts = v !== '0' && v !== 'false';
     }
-    if (key === 'hc' && value) {
-      // Legacy: Hidden catalogs converted to selected catalogs
-      const validCatalogs = ['top', 'season', 'airing', 'movies'];
-      const hidden = value.split(',')
-        .map(c => c.trim().toLowerCase())
-        .filter(c => validCatalogs.includes(c));
-      // Convert hidden to selected (inverse)
-      config.selectedCatalogs = validCatalogs.filter(c => !hidden.includes(c));
-    }
-    // Note: sc= and uid= are parsed above the loop to preserve underscores
-    // Legacy: direct token in URL (deprecated, use uid instead)
-    if (key === 'al' && value) {
-      config.anilistToken = decodeURIComponent(value);
-    }
-    if (key === 'mal' && value) {
-      config.malToken = decodeURIComponent(value);
-    }
-    // Debrid settings
-    if (key === 'dp' && value) {
-      // Debrid provider (e.g., dp=realdebrid). Streaming is gone from this
-      // worker, so the value is only carried along; it used to be checked
-      // against a DEBRID_PROVIDERS table that was deleted with streaming,
-      // which threw and reset the whole config to defaults.
-      config.debridProvider = value.toLowerCase();
-    }
-    if (key === 'dk' && value) {
-      // Debrid API key (CASE SENSITIVE - AllDebrid keys are case-sensitive!)
-      config.debridApiKey = decodeURIComponent(value);
-    }
-    // Stream mode (new) - replaces enableTorrents
-    if (key === 'sm' && value) {
-      const lowerValue = value.toLowerCase();
-      if (['https', 'torrents', 'both'].includes(lowerValue)) {
-        config.streamMode = lowerValue;
-      }
-    }
-    // Legacy: tor=0 means https only
-    if (key === 'tor' && (value.toLowerCase() === '0' || value.toLowerCase() === 'false')) {
-      config.streamMode = 'https';
-    }
-    if (key === 'aa' && (value.toLowerCase() === '0' || value.toLowerCase() === 'false')) {
-      config.enableAllAnime = false;
-    }
-    if (key === 'raw' && (value.toLowerCase() === '1' || value.toLowerCase() === 'true')) {
-      config.preferRaw = true;
-    }
-    // Subtitle languages
-    if (key === 'slang' && value) {
-      config.subtitleLanguages = value.split(',').map(l => l.trim().toLowerCase()).filter(Boolean);
-    }
-    // Content origins (e.g., co=JP,KR,CN - only show anime from these countries)
+    // Content origins, e.g. co=JP,KR
     if (key === 'co' && value) {
       config.contentOrigins = value.split(',').map(o => o.trim().toUpperCase()).filter(Boolean);
     }
-    // Minimum runtime in minutes (e.g., minrt=15 filters out shows with episodes < 15 min)
+    // Minimum episode length in minutes, e.g. minrt=15
     if (key === 'minrt' && value) {
-      const rt = parseInt(value, 10);
-      if (!isNaN(rt) && rt >= 0) config.minRuntime = rt;
+      const minutes = parseInt(value, 10);
+      if (!isNaN(minutes) && minutes >= 0) config.minRuntime = minutes;
     }
     // Tracking: minutes to wait after playback starts (wd=0 updates at once)
     if (key === 'wd' && value !== '') {
-      const wd = parseInt(value, 10);
-      if (!isNaN(wd) && wd >= 0 && wd <= 120) config.watchDelayMinutes = wd;
+      const wait = parseInt(value, 10);
+      if (!isNaN(wait) && wait >= 0 && wait <= 120) config.watchDelayMinutes = wait;
     }
     // Tracking: ol=1 leaves shows that are not on the list untouched
-    if (key === 'ol' && (value === '1' || value.toLowerCase() === 'true')) {
-      config.onlyListed = true;
-    }
-    // SubDL API key (already extracted above, but keep for legacy support)
-    if (key === 'sk' && value && !config.subdlApiKey) {
-      config.subdlApiKey = decodeURIComponent(value);
-    }
-    // Debrid API key (already extracted above, but keep for legacy support)
-    if (key === 'dk' && value && !config.debridApiKey) {
-      config.debridApiKey = decodeURIComponent(value);
-    }
+    if (key === 'ol' && (value === '1' || value.toLowerCase() === 'true')) config.onlyListed = true;
   }
-  
-    return config;
-  } catch (error) {
-    // Log the error but return default config to prevent 500 errors
-    console.error(`[Config] Parse error for "${configStr}": ${error.message}`);
-    return { 
-      excludeLongRunning: false, 
-      showCounts: true, 
-      selectedCatalogs: ['top', 'season', 'airing', 'movies'],
-      anilistToken: '', 
-      malToken: '', 
-      userId: '',
-      debridProvider: '',
-      debridApiKey: '',
-      streamMode: 'both',
-      enableAllAnime: true,
-      preferRaw: false,
-      subtitleLanguages: ['en', 'ja'],
-      subdlApiKey: '',
-      rpdbApiKey: '',
-      torrentPrefs: [],
-      contentOrigins: [],
-      minRuntime: 0
-    };
-  }
+
+  return config;
 }
 
-// ===== STREAM HANDLING =====
+// ===== STOCK CATALOG LOOKUP =====
 
-// Levenshtein distance for fuzzy matching
-function levenshteinDistance(str1, str2) {
-  const m = str1.length;
-  const n = str2.length;
-  
-  if (m === 0) return n;
-  if (n === 0) return m;
-  
-  const dp = Array(m + 1).fill(null).map(() => Array(n + 1).fill(0));
-  
-  for (let i = 0; i <= m; i++) dp[i][0] = i;
-  for (let j = 0; j <= n; j++) dp[0][j] = j;
-  
-  for (let i = 1; i <= m; i++) {
-    for (let j = 1; j <= n; j++) {
-      const cost = str1[i - 1] === str2[j - 1] ? 0 : 1;
-      dp[i][j] = Math.min(
-        dp[i - 1][j] + 1,
-        dp[i][j - 1] + 1,
-        dp[i - 1][j - 1] + cost
-      );
-    }
-  }
-  
-  return dp[m][n];
-}
-
-function stringSimilarity(str1, str2) {
-  const maxLen = Math.max(str1.length, str2.length);
-  if (maxLen === 0) return 100;
-  const distance = levenshteinDistance(str1, str2);
-  return ((maxLen - distance) / maxLen) * 100;
-}
 
 // Find anime by any ID in catalog (supports IMDB tt*, MAL mal-*, Kitsu kitsu:*)
 function findAnimeById(catalog, id) {
@@ -4121,10 +2572,6 @@ function findAnimeById(catalog, id) {
   return null;
 }
 
-// Legacy function for backwards compatibility
-function findAnimeByImdbId(catalog, imdbId) {
-  return findAnimeById(catalog, imdbId);
-}
 
 // ===== SHARDED TITLE LOOKUP =====
 // Per-namespace KV buckets generated by upload-to-kv.js:
@@ -4163,148 +2610,7 @@ async function findAnimeByIdFast(id) {
       return bucket.find(a => a.id === id) || null;
   }
 }
-// Direct AllAnime show ID mappings for popular series
-// Maps: IMDB ID + season -> AllAnime show ID
-// This bypasses search entirely for known popular series
-const DIRECT_ALLANIME_IDS = {
-  // My Hero Academia seasons (tt5626028)
-  'tt5626028:1': 'gKwRaeqdMMkgmCLZw', // MHA Season 1 (13 eps)
-  'tt5626028:2': 'JYfouPvxtkY5923Me', // MHA Season 2 (25 eps) - "Hero Academia 2"
-  'tt5626028:3': '9ufLY3tw89ppeMhSK', // MHA Season 3 (25 eps) - "Hero Academia 3"
-  'tt5626028:4': 'f2EZhiqts8FwRYi8E', // MHA Season 4 (25 eps) - "Hero Academia S4"
-  'tt5626028:5': '8XhppLabWy7vJ8v76', // MHA Season 5 (25 eps) - "Boku no Academia S 5"
-  'tt5626028:6': 'Yr7ha4n76ofd7BeSX', // MHA Season 6 (25 eps)
-  'tt5626028:7': 'cskJzx6rseAgcGcAe', // MHA Season 7 (21 eps)
-  
-  // Solo Leveling (tt21209876)
-  'tt21209876:1': 'B6AMhLy6EQHDgYgBF', // Solo Leveling Season 1 (Ore dake Level Up na Ken)
-  'tt21209876:2': '9NdrgcZjsp7HEJ5oK', // Solo Leveling Season 2 (Arise from the Shadow)
-  
-  // Demon Slayer: Kimetsu no Yaiba (tt9335498)
-  'tt9335498:1': 'gvwLtiYciaenJRoFy', // Kimetsu no Yaiba Season 1 (26 eps) - MAL:38000
-  'tt9335498:2': 'ECmu5W4MPnKNFXqPZ', // Mugen Train Arc (7 eps) - MAL:49926
-  'tt9335498:3': 'SJms742bSTrcyJZay', // Yuukaku-hen / Entertainment District Arc (11 eps) - MAL:47778
-  'tt9335498:4': 'XJzfDyv8vsXWCMkTk', // Katanakaji no Sato-hen / Swordsmith Village (11 eps) - MAL:51019
-  'tt9335498:5': 'ubGJNAmJmdKSjNBSX', // Hashira Geiko-hen / Hashira Training (8 eps) - MAL:55701
-  
-  // Jujutsu Kaisen (tt12343534)
-  'tt12343534:1': '8Ti9Lnd3gW7TgeCXj', // Jujutsu Kaisen Season 1 (24 eps) - MAL:40748
-  
-  // Note: Attack on Titan Season 1 (tt2560140:1) is NOT available on AllAnime search
-  // Season 2+ are available but S1 is missing from their index
-};
 
-// Title aliases for anime with different names across sources
-// Maps: our catalog name -> AllAnime search terms (used as fallback)
-const TITLE_ALIASES = {
-  'my hero academia': ['Boku no Hero Academia'],
-  'attack on titan': ['Shingeki no Kyojin'],
-  'demon slayer': ['Kimetsu no Yaiba'],
-  'jujutsu kaisen': ['Jujutsu Kaisen'],
-  'solo leveling': ['Ore dake Level Up na Ken', 'Solo Leveling'],
-  'dark moon: kuro no tsuki - tsuki no saidan': ['Dark Moon: Tsuki no Saidan', 'Dark Moon: The Blood Altar'],
-  'dark moon: kuro no tsuki': ['Dark Moon: Tsuki no Saidan', 'Dark Moon: The Blood Altar'],
-  'monogatari series: off & monster season': ['Monogatari Series: Off & Monster Season', 'Monogatari Off Monster'],
-};
-
-// Search AllAnime for matching show (using direct API)
-// Now supports optional malId/aniListId for exact verification
-async function findAllAnimeShow(title, malId = null, aniListId = null) {
-  if (!title) return null;
-  
-  // Check for known title aliases first
-  const normalizedTitle = title.toLowerCase();
-  for (const [aliasKey, searchTerms] of Object.entries(TITLE_ALIASES)) {
-    if (normalizedTitle.includes(aliasKey) || aliasKey.includes(normalizedTitle)) {
-      for (const searchTerm of searchTerms) {
-        console.log(`Trying alias: "${searchTerm}" for "${title}"`);
-        const results = await searchAllAnime(searchTerm, 5);
-        if (results && results.length > 0) {
-          // If we have MAL/AniList ID, verify before accepting
-          if (malId || aniListId) {
-            const verified = results.find(r => 
-              (malId && r.malId === malId) || (aniListId && r.aniListId === aniListId)
-            );
-            if (verified) {
-              console.log(`Found via alias + ID verification: ${verified.id} - ${verified.title}`);
-              return verified.id;
-            }
-          } else {
-            console.log(`Found via alias: ${results[0].id} - ${results[0].title}`);
-            return results[0].id;
-          }
-        }
-      }
-    }
-  }
-  
-  try {
-    const results = await searchAllAnime(title, 15);
-    
-    if (!results || results.length === 0) return null;
-    
-    // PRIORITY 1: Direct MAL/AniList ID match (most reliable)
-    if (malId || aniListId) {
-      const idMatch = results.find(r => 
-        (malId && r.malId === malId) || (aniListId && r.aniListId === aniListId)
-      );
-      if (idMatch) {
-        console.log(`Found via ID match (MAL:${malId}/AL:${aniListId}): ${idMatch.id} - ${idMatch.title}`);
-        return idMatch.id;
-      }
-      console.log(`No ID match found among ${results.length} results for MAL:${malId}/AL:${aniListId}`);
-    }
-    
-    // PRIORITY 2: Fuzzy title matching (fallback)
-    // Normalize titles for matching
-    const normalizedSearchTitle = title.toLowerCase().replace(/[^a-z0-9]/g, '');
-    
-    // Find best match using Levenshtein distance
-    let bestMatch = null;
-    let bestScore = 0;
-    
-    for (const show of results) {
-      let score = 0;
-      const showName = (show.title || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-      const nativeTitle = (show.nativeTitle || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-      
-      // Exact match
-      if (showName === normalizedSearchTitle) {
-        score = 100;
-      } else if (showName.includes(normalizedSearchTitle) || normalizedSearchTitle.includes(showName)) {
-        score = 80;
-      } else {
-        // Fuzzy match
-        const similarity = Math.max(
-          stringSimilarity(normalizedSearchTitle, showName),
-          stringSimilarity(normalizedSearchTitle, nativeTitle)
-        );
-        score = similarity * 0.9;
-      }
-      
-      if (show.type === 'TV') score += 3;
-      if (show.type === 'Movie') score += 2;
-      
-      if (score > bestScore) {
-        bestScore = score;
-        bestMatch = show;
-      }
-    }
-    
-    // Increase threshold when we have IDs but couldn't match them (extra cautious)
-    const threshold = (malId || aniListId) ? 75 : 60;
-    if (bestMatch && bestScore >= threshold) {
-      console.log(`Found via title match (score:${bestScore.toFixed(1)}): ${bestMatch.id} - ${bestMatch.title}`);
-      return bestMatch.id;
-    }
-    
-    console.log(`No confident match for "${title}" (best score: ${bestScore.toFixed(1)}, threshold: ${threshold})`);
-    return null;
-  } catch (e) {
-    console.error('Search error:', e);
-    return null;
-  }
-}
 
 // Handle meta requests - provide episode data from AllAnime
 // Also enriches metadata from AllAnime when Cinemeta data is poor
@@ -4373,127 +2679,50 @@ async function handleMeta(type, id, getCatalog, getListRecord = null) {
     anime = { ...anime, ...overrides };
   }
 
-  // Check if we need to enrich metadata from AllAnime/Cinemeta
-  const needsEnrichment = isMetadataIncomplete(anime);
-
-  // For IMDB IDs Cinemeta is fetched anyway (proper season/episode structure)
-  // — do it first so AllAnime can be skipped when nothing needs it.
+  // For IMDb ids Cinemeta has the season and episode structure.
   if (baseId.startsWith('tt')) {
     cinemeta = await fetchCinemetaMeta(baseId, type);
   }
 
-  // Only hit AllAnime when it can change the output: incomplete metadata
-  // (enrichment), non-IMDB id (no Cinemeta → AllAnime is the episode
-  // fallback), or a Cinemeta entry without a video list.
-  const needAllAnime = needsEnrichment || !baseId.startsWith('tt') || !(cinemeta?.videos?.length);
-  let showDetails = null;
-
-  if (needAllAnime) {
-    const showId = await findAllAnimeShow(anime.name);
-    if (showId) {
-      showDetails = await getAllAnimeShowDetails(showId);
-      if (showDetails && needsEnrichment) {
-        console.log(`Enriching metadata from AllAnime for: ${anime.name}`);
-      }
-    } else {
-      console.log(`No AllAnime match for: ${anime.name}`);
-    }
-  }
-
-  // Build episodes - PRIORITY: Cinemeta (has accurate seasons) > AllAnime > Catalog
-  // Cinemeta is the authoritative source for season/episode structure
-  // AllAnime is only used for stream discovery, not metadata
+  // Episodes, from the best source that has them: Cinemeta, then the
+  // catalog's own list, then plain numbered episodes from its count.
   const episodes = [];
-
-  // For IMDB IDs, ALWAYS prefer Cinemeta's video list for proper season structure
-  // This ensures multi-season anime display correctly in Stremio
-  if (baseId.startsWith('tt')) {
-    if (cinemeta && cinemeta.videos && cinemeta.videos.length > 0) {
-      // Use Cinemeta videos - they have proper season/episode numbers
-      console.log(`Using Cinemeta videos for ${baseId}: ${cinemeta.videos.length} episodes across multiple seasons`);
-      episodes.push(...cinemeta.videos);
-    }
-  }
-  
-  // Fallback to AllAnime episode list if Cinemeta doesn't have videos
-  // This covers cases where Cinemeta is missing data for newer/obscure anime
-  if (episodes.length === 0 && showDetails) {
-    console.log(`Cinemeta videos unavailable, falling back to AllAnime for ${baseId}`);
-    const availableEps = showDetails.availableEpisodesDetail || {};
-    const subEpisodes = availableEps.sub || [];
-    const dubEpisodes = availableEps.dub || [];
-    
-    // Use sub episodes as the primary list (usually more complete)
-    const allEpisodes = [...new Set([...subEpisodes, ...dubEpisodes])].sort((a, b) => parseFloat(a) - parseFloat(b));
-    
-    for (const epNum of allEpisodes) {
-      const epNumber = parseFloat(epNum);
-      // Assume season 1 for AllAnime-only shows (no multi-season data available)
-      const season = 1;
-      
+  if (cinemeta?.videos?.length) {
+    episodes.push(...cinemeta.videos);
+  } else if (Array.isArray(anime.videos) && anime.videos.length > 0) {
+    episodes.push(...anime.videos);
+  } else {
+    const count = Number(anime.episodeCount) || (Number.isFinite(anime.episodes) ? anime.episodes : 0);
+    const start = Date.UTC(anime.year || 2000, 0, 1);
+    for (let n = 1; n <= Math.min(count, 2000); n++) {
       episodes.push({
-        id: `${baseId}:${season}:${Math.floor(epNumber)}`,
-        title: `Episode ${epNumber}`,
-        season: season,
-        episode: Math.floor(epNumber),
-        thumbnail: showDetails.thumbnail || anime.poster, // Use show poster as fallback thumbnail
-        released: new Date().toISOString() // AllAnime doesn't provide release dates easily
+        id: `${baseId}:1:${n}`,
+        title: `Episode ${n}`,
+        season: 1,
+        episode: n,
+        thumbnail: anime.background || anime.poster,
+        released: new Date(start + (n - 1) * 7 * 86400000).toISOString()
       });
     }
   }
-  
-  // Last resort: use catalog videos
-  if (episodes.length === 0 && anime.videos && anime.videos.length > 0) {
-    console.log(`Using catalog videos for ${baseId}`);
-    episodes.push(...anime.videos);
-  }
-  
-  // Build meta object with enrichment from best available source
-  // Priority: AllAnime > Cinemeta > Catalog
-  const hasAllAnime = showDetails !== null;
-  const hasCinemeta = cinemeta !== null;
-  
-  // Determine best source for each field
-  const bestPoster = hasAllAnime && showDetails.thumbnail ? showDetails.thumbnail :
-                     hasCinemeta && cinemeta.poster ? cinemeta.poster : 
-                     anime.poster;
-  
-  const bestDescription = hasAllAnime && showDetails.description ? showDetails.description :
-                          hasCinemeta && cinemeta.description ? cinemeta.description :
-                          anime.description || '';
-  
-  // Clean up description - remove source citations and decode HTML entities
+
+  // Each field from the best source: a manual override, then Cinemeta, then the catalog.
+  const bestDescription = (cinemeta && cinemeta.description) || anime.description || '';
   const cleanDescription = decodeHtmlEntities(stripHtml(bestDescription).replace(/\s*\(Source:.*?\)\s*$/i, '').trim());
-  
-  const bestBackground = overrides.background ? overrides.background :
-                         hasAllAnime && showDetails.banner ? showDetails.banner :
-                         hasCinemeta && cinemeta.background ? cinemeta.background :
-                         anime.background;
-  
-  // Priority: Manual override > AllAnime > Cinemeta > Catalog
-  const bestGenres = overrides.genres ? overrides.genres :
-                     hasAllAnime && showDetails.genres ? showDetails.genres :
-                     hasCinemeta && cinemeta.genres ? cinemeta.genres :
-                     anime.genres || [];
-  
+
   const meta = {
     id: baseId,
     type: 'series',
-    name: anime.name, // Keep original name for consistency
-    poster: bestPoster,
-    background: bestBackground,
+    name: anime.name,
+    poster: (cinemeta && cinemeta.poster) || anime.poster,
+    background: overrides.background || (cinemeta && cinemeta.background) || anime.background,
     description: cleanDescription,
-    genres: bestGenres,
+    genres: overrides.genres || (cinemeta && cinemeta.genres) || anime.genres || [],
     runtime: anime.runtime,
     videos: episodes,
-    releaseInfo: anime.releaseInfo || 
-                 (hasAllAnime && showDetails.status === 'Releasing' ? 'Ongoing' : 
-                  hasAllAnime ? showDetails.status : undefined)
+    releaseInfo: anime.releaseInfo
   };
-  
-  const source = hasAllAnime ? (needsEnrichment ? 'AllAnime-enriched' : 'AllAnime+catalog') : 
-                 hasCinemeta ? 'Cinemeta-enriched' : 'catalog-only';
-  console.log(`Returning meta with ${episodes.length} episodes for ${meta.name} (${source})`);
+
   return { meta };
 }
 
@@ -4617,17 +2846,8 @@ export default {
     const manifestMatch = path.match(/^(?:\/([^\/]+))?\/manifest\.json$/);
     if (manifestMatch) {
       const config = parseConfig(manifestMatch[1]);
-      let data;
-      try {
-        data = await getCatalog();
-      } catch (error) {
-        return jsonResponse({
-          error: 'Failed to load catalog data',
-          message: error.message
-        }, { status: 503 });
-      }
-      // Manifest cached for 24 hours - rarely changes
-      return jsonResponse(getManifest(data.filterOptions, config.showCounts, data.catalog, config.selectedCatalogs, config, url.origin, await loadRows()), {
+      // Built from the rows file alone: the stock catalog is not needed here.
+      return jsonResponse(getManifest(config, url.origin, await loadRows()), {
         maxAge: MANIFEST_CACHE_TTL,
         staleWhileRevalidate: 3600
       });
@@ -4706,7 +2926,9 @@ export default {
       }
 
 
-      // Catalog data is needed by every remaining branch below
+      // What is left is search: the one thing the stock catalog still answers.
+      if (!SEARCH_CATALOG_IDS.has(id)) return jsonResponse({ metas: [] }, { maxAge: 60 });
+
       let catalog;
       try {
         ({ catalog } = await getCatalog());
@@ -4760,61 +2982,7 @@ export default {
         return jsonResponse({ metas }, { maxAge: CATALOG_HTTP_CACHE, staleWhileRevalidate: 300 });
       }
       
-      // Handle regular catalogs
-      if (type !== 'anime') {
-        return jsonResponse({ metas: [] }, { maxAge: 60 });
-      }
-      
-      let catalogResult;
-      switch (id) {
-        case 'anime-top-rated':
-          catalogResult = handleTopRated(catalog, extra.genre, config);
-          break;
-        case 'anime-season-releases':
-          catalogResult = handleSeasonReleases(catalog, extra.genre, config);
-          break;
-        case 'anime-airing':
-          catalogResult = handleAiring(catalog, extra.genre, config);
-          break;
-        case 'anime-movies':
-          catalogResult = handleMovies(catalog, extra.genre, config);
-          break;
-        default:
-          // Handle user list catalogs (AniList and MAL)
-          if (id.startsWith('anime-mal-')) {
-            const listName = id.slice(10); // Remove 'anime-mal-' prefix
-            // Fetch tokens from KV if userId is set
-            if (config.userId && env.USER_TOKENS) {
-              const tokens = await getUserTokens(config.userId, env);
-              if (tokens?.malToken) {
-                config.malToken = tokens.malToken;
-              }
-            }
-            catalogResult = await handleMalCatalog(listName, config, catalog);
-          } else {
-            return jsonResponse({ metas: [] }, { maxAge: 60 });
-          }
-          break;
-      }
-      
-      const skip = parseInt(extra.skip) || 0;
-      const paginated = catalogResult.slice(skip, skip + PAGE_SIZE);
-      let metas = paginated.map(formatAnimeMeta);
-      
-      // Apply RPDB rating posters if user has API key
-      if (config.rpdbApiKey) {
-        metas = metas.map(meta => applyRpdbPoster(meta, config.rpdbApiKey));
-      }
-      
-      // Add debug header for airing catalog
-      const headers = {};
-      if (id === 'anime-airing') {
-        headers['X-Debug-Total-Result'] = catalogResult.length.toString();
-        headers['X-Debug-Paginated'] = paginated.length.toString();
-      }
-      
-      // Catalog results cached for 10 minutes - good balance for airing shows
-      return jsonResponse({ metas }, { maxAge: CATALOG_HTTP_CACHE, staleWhileRevalidate: 300, extraHeaders: headers });
+      return jsonResponse({ metas: [] }, { maxAge: 60 });
     }
     
     
@@ -4869,69 +3037,6 @@ export default {
     
     
     // ===== ACCOUNT CONNECTION API ROUTES =====
-    
-    // AniList OAuth callback - handles the redirect from AniList after authorization
-    // GET /oauth/anilist?access_token=...&expires_in=...
-    if (path === '/oauth/anilist') {
-      // Return HTML page that extracts the hash fragment and saves the token
-      const oauthHtml = `<!DOCTYPE html>
-<html>
-<head>
-  <title>AniList connected · Reading Steiner</title>
-  <style>
-    body { font-family: system-ui; background: #0A0F1C; color: #EEF1F7; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; }
-    .card { background: #161737; border-radius: 16px; padding: 32px; text-align: center; max-width: 400px; }
-    .success { color: #22c55e; font-size: 48px; }
-    .error { color: #ef4444; font-size: 48px; }
-    h1 { margin: 16px 0 8px; }
-    p { color: #5F67AD; }
-    .btn { display: inline-block; background: #3926A6; color: white; padding: 12px 24px; border-radius: 12px; text-decoration: none; margin-top: 16px; }
-  </style>
-</head>
-<body>
-  <div class="card" id="card">
-    <div class="success" id="icon">✓</div>
-    <h1 id="title">Connecting...</h1>
-    <p id="message">Please wait...</p>
-  </div>
-  <script>
-    const hash = window.location.hash.substring(1);
-    const params = new URLSearchParams(hash);
-    const accessToken = params.get('access_token');
-    const expiresIn = params.get('expires_in');
-    
-    if (accessToken) {
-      // Store token in localStorage
-      localStorage.setItem('animestream_anilist_token', accessToken);
-      localStorage.setItem('animestream_anilist_expires', Date.now() + (parseInt(expiresIn) * 1000));
-      
-      document.getElementById('title').textContent = 'AniList Connected!';
-      document.getElementById('message').innerHTML = 'Your AniList account is now linked.<br>You can close this window.';
-      
-      // Notify parent window if opened as popup
-      if (window.opener) {
-        window.opener.postMessage({ type: 'anilist_auth', token: accessToken }, '*');
-        setTimeout(() => window.close(), 2000);
-      }
-    } else {
-      document.getElementById('icon').textContent = '✕';
-      document.getElementById('icon').className = 'error';
-      document.getElementById('title').textContent = 'Connection Failed';
-      document.getElementById('message').textContent = 'Could not connect to AniList. Please try again.';
-      
-      // Notify parent window of failure
-      if (window.opener) {
-        window.opener.postMessage({ type: 'anilist_auth', error: 'No access token received' }, '*');
-      }
-    }
-  </script>
-</body>
-</html>`;
-      return new Response(oauthHtml, {
-        headers: { 'Content-Type': 'text/html; charset=utf-8', ...CORS_HEADERS }
-      });
-    }
-    
     
     // Connect an AniList account - POST /api/connect  { token, key?, viewer }
     // Stores the token under a random install key and returns the key; the
@@ -5087,168 +3192,6 @@ export default {
         return jsonResponse({ ok: true, ...applied });
       }
       return jsonResponse({ error: 'Not found' }, { status: 404 });
-    }
-    
-    // MAL OAuth callback page - GET /mal/callback
-    if (path === '/mal/callback' || path.startsWith('/mal/callback?')) {
-      // Return a simple HTML page that will handle the OAuth code
-      const html = `<!DOCTYPE html><html><head><title>MAL Auth</title></head><body>
-        <script>
-          // Pass the query params to the main configure page
-          window.location.href = '/configure' + window.location.search + '&mal_callback=1';
-        </script>
-        <p>Redirecting...</p>
-      </body></html>`;
-      return new Response(html, {
-        headers: { 'Content-Type': 'text/html; charset=utf-8', ...CORS_HEADERS }
-      });
-    }
-    
-    // MAL token exchange - POST /api/mal/token
-    if (path === '/api/mal/token' && request.method === 'POST') {
-      try {
-        const { code, codeVerifier, redirectUri } = await request.json();
-        
-        const MAL_CLIENT_ID = 'e1c53f5d91d73133d628b7e2f56df992';
-        const MAL_CLIENT_SECRET = '8a063b9c3a6f00e8a455ebe1f1b338a742f42e4e0f0b98f18f02e0ec207d4e09';
-        
-        const tokenResponse = await fetch('https://myanimelist.net/v1/oauth2/token', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: new URLSearchParams({
-            client_id: MAL_CLIENT_ID,
-            client_secret: MAL_CLIENT_SECRET,
-            grant_type: 'authorization_code',
-            code: code,
-            code_verifier: codeVerifier,
-            redirect_uri: redirectUri
-          }).toString()
-        });
-        
-        const tokenData = await tokenResponse.json();
-        
-        if (tokenData.error) {
-          return jsonResponse({ error: tokenData.error, message: tokenData.message || tokenData.hint }, { status: 400 });
-        }
-        
-        return jsonResponse(tokenData);
-      } catch (error) {
-        return jsonResponse({ error: 'Token exchange failed', message: error.message }, { status: 500 });
-      }
-    }
-    
-    // Get MAL user info - GET /api/mal/user
-    // Uses Jikan API (unofficial MAL API) - no rate limiting issues
-    if (path === '/api/mal/user') {
-      const authHeader = request.headers.get('Authorization');
-      const token = authHeader?.replace('Bearer ', '');
-      
-      if (!token) {
-        return jsonResponse({ error: 'No token provided' }, { status: 401 });
-      }
-      
-      try {
-        // First verify the token with MAL (we still need OAuth for scrobbling)
-        const userResponse = await fetch('https://api.myanimelist.net/v2/users/@me', {
-          headers: { 'Authorization': 'Bearer ' + token }
-        });
-        
-        if (!userResponse.ok) {
-          return jsonResponse({ error: 'Invalid or expired token' }, { status: 401 });
-        }
-        
-        const userData = await userResponse.json();
-        return jsonResponse({ user: { name: userData.name, id: userData.id } });
-      } catch (error) {
-        return jsonResponse({ error: 'Failed to fetch user', message: error.message }, { status: 500 });
-      }
-    }
-    
-    // Get MAL user's anime lists - GET /api/mal/lists
-    if (path === '/api/mal/lists') {
-      const authHeader = request.headers.get('Authorization');
-      const token = authHeader?.replace('Bearer ', '');
-      
-      if (!token) {
-        return jsonResponse({ error: 'No token provided' }, { status: 401 });
-      }
-      
-      try {
-        // MAL has standard lists: watching, completed, on_hold, dropped, plan_to_watch
-        const lists = [
-          { name: 'Watching', status: 'watching' },
-          { name: 'Completed', status: 'completed' },
-          { name: 'On Hold', status: 'on_hold' },
-          { name: 'Dropped', status: 'dropped' },
-          { name: 'Plan to Watch', status: 'plan_to_watch' }
-        ];
-        
-        const formattedLists = [];
-        
-        for (const list of lists) {
-          try {
-            const response = await fetch(`https://api.myanimelist.net/v2/users/@me/animelist?status=${list.status}&limit=1`, {
-              headers: { 'Authorization': 'Bearer ' + token }
-            });
-            
-            if (response.ok) {
-              const data = await response.json();
-              // MAL API doesn't give total count directly, but we can see if list has entries
-              if (data.data && data.data.length > 0) {
-                formattedLists.push({
-                  name: list.name,
-                  status: list.status,
-                  count: data.paging?.next ? '10+' : data.data.length
-                });
-              }
-            }
-          } catch {}
-        }
-        
-        return jsonResponse({ lists: formattedLists });
-      } catch (error) {
-        console.error('[MAL Lists] Error:', error.message);
-        return jsonResponse({ error: 'Failed to fetch lists', message: error.message }, { status: 500 });
-      }
-    }
-    
-    
-    // Get ID mappings - GET /api/mappings/:imdbId
-    const mappingsMatch = path.match(/^\/api\/mappings\/(tt\d+)(?::(\d+))?$/);
-    if (mappingsMatch) {
-      const [, imdbId, seasonStr] = mappingsMatch;
-      const season = seasonStr ? parseInt(seasonStr) : null;
-      
-      const mappings = await getIdMappingsFromImdb(imdbId, season);
-      return jsonResponse({ imdbId, season, mappings });
-    }
-    
-    
-    // Debug catalog endpoint
-    if (path === '/debug/catalog-info') {
-      try {
-        const { catalog } = await getCatalog();
-        const fridayAnime = catalog.filter(a => a.broadcastDay === 'Friday' && a.status === 'ONGOING');
-        const malOnly = fridayAnime.filter(a => a.id && a.id.startsWith('mal-') && !a.imdb_id);
-        
-        return jsonResponse({
-          totalCatalogSize: catalog.length,
-          fridayOngoingCount: fridayAnime.length,
-          cacheInfo: {
-            timestamp: cacheTimestamp,
-            age: Date.now() - cacheTimestamp,
-            cacheBuster: CACHE_BUSTER
-          },
-          targetAnime: {
-            'mal-59978': catalog.find(a => a.id === 'mal-59978'),
-            'mal-53876': catalog.find(a => a.id === 'mal-53876'),
-            'mal-62804': catalog.find(a => a.id === 'mal-62804')
-          },
-          malOnlyFridayAnime: malOnly.map(a => ({ id: a.id, name: a.name }))
-        });
-      } catch (error) {
-        return jsonResponse({ error: error.message }, { status: 500 });
-      }
     }
     
     // 404 for unknown routes

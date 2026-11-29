@@ -1,45 +1,23 @@
 {
-  "name": "animestream-addon",
-  "version": "1.0.0",
-  "description": "Stremio Addon - Comprehensive Anime Catalog with 40,000+ titles from anime-offline-database",
-  "main": "src/server.js",
+  "name": "anilist-reading-steiner",
+  "version": "2.1.1",
+  "private": true,
+  "description": "Stremio / Nuvio addon: AniList lists as catalogs, episode progress written back to AniList, and rows built daily from AniList",
   "scripts": {
-    "start": "node src/server.js",
-    "dev": "nodemon src/server.js",
-    "build-db": "node scripts/build-database-v4.js",
-    "build-db:test": "node scripts/build-database-v4.js --test",
-    "incremental-update": "node scripts/incremental-update.js",
-    "incremental-update:dry": "node scripts/incremental-update.js --dry-run",
-    "incremental-update:qc": "node scripts/incremental-update.js --quality-control",
-    "incremental-update:new": "node scripts/incremental-update.js --new-anime",
-    "bulk-enrich": "node scripts/bulk-enrich-database.js",
-    "bulk-enrich:dry": "node scripts/bulk-enrich-database.js --dry-run",
-    "bulk-enrich:missing": "node scripts/bulk-enrich-database.js --missing-only",
-    "update-filters": "node scripts/update-filter-options.js",
-    "upload-kv": "node cloudflare-worker/upload-to-kv.js"
+    "test": "node cloudflare-worker/tests/test-tracker.mjs",
+    "check-mapping": "node cloudflare-worker/tests/check-mapping.mjs",
+    "rows": "node scripts/build-rows.mjs",
+    "upload": "node cloudflare-worker/upload-to-kv.js rows filters index titles",
+    "deploy": "cd cloudflare-worker && npx wrangler deploy",
+    "sync": "node agent/sync.mjs"
   },
   "keywords": [
     "stremio",
+    "nuvio",
     "addon",
     "anime",
-    "myanimelist",
-    "kitsu",
-    "anilist",
-    "catalog",
-    "anime-offline-database"
+    "anilist"
   ],
   "author": "",
-  "license": "MIT",
-  "dependencies": {
-    "express": "^4.18.2",
-    "lru-cache": "^10.0.1",
-    "node-fetch": "^2.7.0"
-  },
-  "devDependencies": {
-    "better-sqlite3": "^12.6.2",
-    "nodemon": "^3.0.1"
-  },
-  "engines": {
-    "node": ">=18.0.0"
-  }
+  "license": "MIT"
 }
