@@ -315529,7 +315529,7 @@
       "_matchSource": "imdb_exact",
       "_mergedSeasons": 2,
       "countryOfOrigin": "CN",
-      "broadcastDay": "Sunday",
+      "broadcastDay": "Monday",
       "episodes": 180
     },
     {
@@ -338873,7 +338873,7 @@
       ],
       "_matchSource": "imdb_exact",
       "countryOfOrigin": "CN",
-      "broadcastDay": "Friday",
+      "broadcastDay": "Saturday",
       "episodes": 182
     },
     {
@@ -379452,7 +379452,7 @@
       ],
       "_matchSource": "imdb_exact",
       "countryOfOrigin": "JP",
-      "broadcastDay": "Sunday"
+      "broadcastDay": "Monday"
     },
     {
       "id": "tt12885386",
@@ -391687,7 +391687,7 @@
         "Keroro Gunsou☆",
         "ケロロ軍曹☆"
       ],
-      "broadcastDay": "Friday",
+      "broadcastDay": "Saturday",
       "countryOfOrigin": "JP"
     },
     {
@@ -391861,7 +391861,7 @@
         "Maomao no Hitorigoto 3rd Season",
         "猫猫のひとりごと 第3期"
       ],
-      "broadcastDay": "Sunday",
+      "broadcastDay": "Monday",
       "countryOfOrigin": "JP"
     },
     {
@@ -392146,7 +392146,7 @@
         "Luo Xiaohei Zhan Ji: Xue Qian Pian",
         "罗小黑战记 学前篇"
       ],
-      "broadcastDay": "Thursday",
+      "broadcastDay": "Friday",
       "countryOfOrigin": "CN"
     },
     {
@@ -392181,7 +392181,7 @@
         "Da Xia Shou Mu Ren",
         "大夏守墓人"
       ],
-      "broadcastDay": "Tuesday",
+      "broadcastDay": "Wednesday",
       "countryOfOrigin": "CN"
     },
     {
