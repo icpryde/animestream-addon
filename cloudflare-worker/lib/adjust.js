@@ -56,10 +56,19 @@ export async function readAdjustments(env, installKey) {
   return (results || []).map(rowToAdjustment);
 }
 
+// AniList clears a date when every part of it is sent as null.
+const NO_DATE = { year: null, month: null, day: null };
+
 /**
  * What to send AniList so an entry stands at `target` episodes.
  * Unlike a play, this may lower the count. Reaching the last episode
  * completes the show; coming back down from Completed reopens it.
+ *
+ * Back to 0 means the show was not started after all: it returns to
+ * Planning and loses its start date, so the next real start stamps a new
+ * one. That holds for a show already standing at 0 in Watching too, which
+ * is how one that was started by mistake gets put back. A rewatch, a paused
+ * show and a dropped show keep their list.
  */
 export function planSetProgress(media, target) {
   const entry = media.mediaListEntry || null;
@@ -70,11 +79,16 @@ export function planSetProgress(media, target) {
   let progress = Math.max(0, Math.round(Number(target) || 0));
   if (total) progress = Math.min(progress, total);
 
+  const atZeroInWatching = progress === 0 && status === 'CURRENT';
   if (!entry && progress === 0) return { action: 'skip', reason: 'nothing-to-change' };
-  if (entry && progress === current) return { action: 'skip', reason: 'already-there' };
+  if (entry && progress === current && !atZeroInWatching) return { action: 'skip', reason: 'already-there' };
 
   const variables = { mediaId: media.id, progress };
-  if (total != null && progress >= total) {
+  if (progress === 0 && (status === 'CURRENT' || status === 'COMPLETED' || status === 'PLANNING')) {
+    variables.status = 'PLANNING';
+    if (entry.startedAt?.year) variables.startedAt = NO_DATE;
+    if (status === 'COMPLETED') variables.completedAt = NO_DATE;
+  } else if (total != null && progress >= total) {
     variables.status = 'COMPLETED';
     if (status !== 'COMPLETED') variables.completedAt = today();
   } else if (status === 'REPEATING' || status === 'PAUSED' || status === 'DROPPED') {

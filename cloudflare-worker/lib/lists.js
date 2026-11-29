@@ -317,5 +317,5 @@ export function watchingEntries(record, limit = 60) {
   return out
     .sort((a, b) => b.updatedAt - a.updatedAt)
     .slice(0, limit)
-    .map(e => ({ id: e.id, title: e.title, progress: e.progress || 0, episodes: e.episodes || null }));
+    .map(e => ({ id: e.id, title: e.title, progress: e.progress || 0, episodes: e.episodes || null, rewatching: e.status === 'REPEATING' }));
 }

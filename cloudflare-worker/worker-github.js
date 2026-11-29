@@ -667,7 +667,7 @@ const CONFIGURE_HTML = `<!doctype html>
             </div>
           </div>
           <div class="section-title" style="font-size:14px;margin:16px 0 8px">Set episodes by hand</div>
-          <div class="help" style="margin-bottom:8px">For what the apps cannot tell AniList: an episode watched somewhere else, "mark as watched" in the app, or one you started and did not finish. Changes reach AniList in about a minute.</div>
+          <div class="help" style="margin-bottom:8px">For what the apps cannot tell AniList: an episode watched somewhere else, "mark as watched" in the app, or one you started and did not finish. Changes reach AniList in about a minute. Taking a show back to 0 moves it to Planning.</div>
           <div id="watchingList" style="font-size:14px"></div>
           <div class="section-title" style="font-size:14px;margin:16px 0 8px">Recent activity <a href="#" id="activityRefresh" style="color:#c9a0ff;font-weight:400;margin-left:8px">Refresh</a></div>
           <div id="activity" class="help" style="font-size:13px;line-height:1.7"></div>
@@ -1058,7 +1058,8 @@ const CONFIGURE_HTML = `<!doctype html>
         const pending = wanted[w.id];
         const shown = pending ? pending.target : w.progress;
         const total = w.episodes ? ' / ' + w.episodes : '';
-        const saving = pending && !pending.written ? ' <span style="opacity:.6">saving</span>' : '';
+        const note = pending && pending.leaving ? 'moving to Planning' : (pending && !pending.written ? 'saving' : '');
+        const saving = note ? ' <span style="opacity:.6">' + note + '</span>' : '';
         const button = (step, label, sign) =>
           '<button type="button" class="btn btn-outline" data-adjust="' + w.id + '" data-step="' + step + '" aria-label="' + label + ': ' + escapeHtml(w.title) + '" style="padding:2px 12px;min-width:38px">' + sign + '</button>';
         return '<div style="display:flex;align-items:center;gap:10px;padding:6px 0;border-bottom:1px solid rgba(255,255,255,.06)">' +
@@ -1082,7 +1083,8 @@ const CONFIGURE_HTML = `<!doctype html>
         const show = (account.watching || []).find(w => String(w.id) === String(id));
         const age = Date.now() - mine.at;
         mine.written = !waiting[id] && age > 4000;
-        const agreed = show && show.progress === mine.target;
+        // A show sent back to Planning is settled once it has left this list.
+        const agreed = mine.leaving ? !show : (show && show.progress === mine.target);
         if ((mine.written && agreed) || age > 5 * 60000) delete wanted[id];
       });
     }
@@ -1106,11 +1108,17 @@ const CONFIGURE_HTML = `<!doctype html>
       const show = (account.watching || []).find(w => w.id === id);
       if (!show) return;
       const current = wanted[id] ? wanted[id].target : show.progress;
-      let target = current + Number(btn.getAttribute('data-step'));
+      const step = Number(btn.getAttribute('data-step'));
+      let target = current + step;
       if (target < 0) target = 0;
       if (show.episodes && target > show.episodes) target = show.episodes;
-      if (target === current) return;
-      wanted[id] = { target: target, at: Date.now() };
+      // Back to 0 (or minus on a show already at 0) returns the show to
+      // Planning. It leaves this list, so ask first. A rewatch stays put.
+      const leaving = step < 0 && target === 0 && !show.rewatching;
+      if (leaving && wanted[id] && wanted[id].leaving) return;
+      if (target === current && !leaving) return;
+      if (leaving && !confirm('Move "' + show.title + '" back to Planning? It leaves Watching and its start date is cleared.')) return;
+      wanted[id] = { target: target, at: Date.now(), leaving: leaving };
       renderWatching();
       try {
         const res = await fetch('/api/adjust', {
@@ -1151,7 +1159,9 @@ const CONFIGURE_HTML = `<!doctype html>
         rows.push('<div>&#9203; ' + escapeHtml(q.videoId) + ' &middot; ' + when + '</div>');
       });
       (account.history || []).forEach(h => {
-        if (h.result === 'updated' || h.result === 'set') {
+        if (h.result === 'set' && h.status === 'PLANNING') {
+          rows.push('<div><span style="color:#22c55e">&#10003;</span> ' + escapeHtml(h.title) + ' &middot; moved back to Planning &middot; set by hand <span style="opacity:.6">' + timeAgo(h.at) + '</span></div>');
+        } else if (h.result === 'updated' || h.result === 'set') {
           const total = h.total ? '/' + h.total : '';
           const done = (h.status === 'COMPLETED' ? ' &middot; completed' : '') + (h.result === 'set' ? ' &middot; set by hand' : '');
           rows.push('<div><span style="color:#22c55e">&#10003;</span> ' + escapeHtml(h.title) + ' &middot; episode ' + h.episode + total + done + ' <span style="opacity:.6">' + timeAgo(h.at) + '</span></div>');

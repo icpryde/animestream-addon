@@ -520,6 +520,55 @@ await test('two presses for one show leave only the newer; a press never goes pa
   assert.equal(planSetProgress({ ...media, mediaListEntry: { progress: 3, status: 'PAUSED' } }, 4).variables.status, 'PAUSED', 'a paused show stays paused');
 });
 
+await test('back to 0 by hand returns a show to Planning with no start date; a rewatch stays where it is', async () => {
+  const { key, user } = await install({ verified: false });
+  anilist.entries.set(`${user}:154587`, { status: 'PLANNING', progress: 0, updatedAt: 100 });
+  anilist.entries.set(`${user}:21`, { status: 'CURRENT', progress: 5, updatedAt: 50 });
+  await sync();
+
+  // Started by mistake: the play moves it to Watching and stamps a start date.
+  await play(key, 'tt22248376:1:1'); await sync();
+  assert.equal(entryOf(user, 154587).status, 'CURRENT');
+  assert.ok(entryOf(user, 154587).startedAt.year);
+
+  await queueAdjustment(env, key, 154587, 0); await sync();
+  assert.deepEqual({ status: entryOf(user, 154587).status, progress: entryOf(user, 154587).progress }, { status: 'PLANNING', progress: 0 });
+  assert.equal(entryOf(user, 154587).startedAt.year, null, 'the start date goes with it');
+  const event = (await readHistory(env, key))[0];
+  assert.deepEqual({ result: event.result, status: event.status }, { result: 'set', status: 'PLANNING' });
+  const record = await readLists(env, key);
+  assert.ok(!watchingEntries(record).some(w => w.id === 154587), 'it is off the by-hand list at once');
+  assert.ok(metasForCatalog(record, 'Planning').some(m => m.id === 'tt22248376'), 'and back in the Planning row');
+  assert.ok(!metasForCatalog(record, 'Watching').some(m => m.id === 'tt22248376'));
+
+  // Already standing at 0 in Watching: minus still sends it back.
+  anilist.entries.set(`${user}:140960`, { status: 'CURRENT', progress: 0, updatedAt: 1, startedAt: { year: 2026, month: 11, day: 29 } });
+  await queueAdjustment(env, key, 140960, 0); await sync();
+  assert.equal(entryOf(user, 140960).status, 'PLANNING');
+  assert.equal(entryOf(user, 140960).startedAt.year, null);
+
+  // Starting it for real later stamps a fresh start date.
+  await play(key, 'tt22248376:1:2'); await sync();
+  assert.deepEqual({ status: entryOf(user, 154587).status, progress: entryOf(user, 154587).progress }, { status: 'CURRENT', progress: 2 });
+  assert.ok(entryOf(user, 154587).startedAt.year);
+
+  const media = entry => ({ id: 1, episodes: 12, title: { english: 'Show' }, mediaListEntry: entry });
+  assert.equal(planSetProgress(media({ progress: 1, status: 'REPEATING' }), 0).variables.status, 'REPEATING', 'a rewatch restarts, it does not leave');
+  assert.equal(planSetProgress(media({ progress: 0, status: 'REPEATING' }), 0).action, 'skip');
+  assert.equal(planSetProgress(media({ progress: 2, status: 'PAUSED' }), 0).variables.status, 'PAUSED');
+  assert.equal(planSetProgress(media({ progress: 0, status: 'PLANNING' }), 0).action, 'skip');
+  assert.equal(planSetProgress(media({ progress: 1, status: 'CURRENT' }), 0).variables.startedAt, undefined, 'no start date, nothing to clear');
+  const reopened = planSetProgress(media({ progress: 12, status: 'COMPLETED' }), 0).variables;
+  assert.deepEqual({ status: reopened.status, done: reopened.completedAt.year }, { status: 'PLANNING', done: null });
+  assert.equal(planSetProgress(media({ progress: 0, status: 'CURRENT' }), 1).variables.status, 'CURRENT', 'plus on a show at 0 is an ordinary count');
+
+  const flags = watchingEntries({ lists: [{ status: 'CURRENT', entries: [
+    { id: 1, title: 'A', status: 'CURRENT', progress: 0, updatedAt: 2 },
+    { id: 2, title: 'B', status: 'REPEATING', progress: 0, updatedAt: 1 },
+  ] }] }).map(w => w.rewatching);
+  assert.deepEqual(flags, [false, true], 'the page is told which shows are rewatches');
+});
+
 await test('AniList unreachable: a count set by hand waits and is written by a later pass', async () => {
   const { key, user } = await install();
   anilist.entries.set(`${user}:140960`, { status: 'CURRENT', progress: 1, updatedAt: 1 });
