@@ -1,0 +1,52 @@
+name: Daily rows
+
+# Refreshes the addon's own rows (trending, this season, what is airing, the
+# film rows) from AniList once a day and uploads them to Cloudflare. About
+# eighty plain requests to AniList, paced under its limit: four or five
+# minutes, no redeploy.
+#
+# The heavier work (search index, the season matching table, redeploying
+# the addon) stays in the weekly job, which also saves the rows file to the
+# repository; this one only uploads it.
+#
+# Needs repository secrets CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID.
+
+on:
+  schedule:
+    - cron: '41 8 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-rows
+  cancel-in-progress: false
+
+jobs:
+  rows:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: |
+            scripts
+            cloudflare-worker
+            data/rows.json
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: Install the Cloudflare tool
+        run: npm install --no-save --no-audit --no-fund wrangler@4
+
+      - name: Fetch the rows from AniList
+        run: node scripts/build-rows.mjs
+
+      - name: Upload them to Cloudflare
+        run: node cloudflare-worker/upload-to-kv.js rows

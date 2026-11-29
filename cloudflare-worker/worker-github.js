@@ -3273,15 +3273,33 @@ function handleMovies(catalogData, genreFilter, config) {
  * The rows file the weekly job built from AniList, or null when it has not
  * been uploaded (the stock catalog then answers the rows it can).
  */
+let rowsMemo = null;                 // { data, at }
+const ROWS_MEMORY_MS = 30 * 60000;   // re-read from KV this often: the file changes once a day
+
 async function loadRows() {
-  const data = await kvCacheGet(`rows:${CACHE_BUSTER}`);
-  if (!Array.isArray(data?.series) || !Array.isArray(data?.films)) return null;
-  if (!data.byId) {
-    Object.defineProperty(data, 'byId', {
-      value: new Map([...data.series, ...data.films].map(e => [e.id, e])),
-      enumerable: false,
-    });
+  if (rowsMemo && Date.now() - rowsMemo.at < ROWS_MEMORY_MS) return rowsMemo.data;
+
+  let data = null;
+  try {
+    data = __ENV?.API_CACHE ? await __ENV.API_CACHE.get(`rows:${CACHE_BUSTER}`, 'json') : null;
+  } catch (e) {
+    console.error('[Rows] Could not read the rows file:', e.message);
   }
+  if (!Array.isArray(data?.series) || !Array.isArray(data?.films)) data = null;
+
+  if (!data) {
+    // A failed read keeps the copy already in memory, and a missing file is
+    // looked for again in a minute rather than in half an hour.
+    const previous = rowsMemo?.data || null;
+    rowsMemo = { data: previous, at: Date.now() - ROWS_MEMORY_MS + 60000 };
+    return previous;
+  }
+
+  Object.defineProperty(data, 'byId', {
+    value: new Map([...data.series, ...data.films].map(e => [e.id, e])),
+    enumerable: false,
+  });
+  rowsMemo = { data, at: Date.now() };
   return data;
 }
 
@@ -4672,6 +4690,22 @@ export default {
         });
       }
 
+      // The addon's own rows, from AniList (lib/rows.js). Answered here,
+      // before the stock catalog is loaded: that file is several megabytes
+      // and these rows do not need it. The stock catalog further down only
+      // answers a row when the rows file has not been uploaded.
+      const ownRows = await loadRows();
+      const ownRow = ownRows && type === 'anime' ? pickOwnRow(id, extra.genre, ownRows, config) : null;
+      if (ownRow) {
+        const skipOwn = parseInt(extra.skip) || 0;
+        let ownMetas = rowMetas(ownRow.entries, { byId: ownRows.byId, showTitle: !!ownRow.showTitle })
+          .slice(skipOwn, skipOwn + PAGE_SIZE);
+        if (config.rpdbApiKey) ownMetas = ownMetas.map(meta => applyRpdbPoster(meta, config.rpdbApiKey));
+        // An hour: these rows say things like "episode 9 in 2 days".
+        return jsonResponse({ metas: ownMetas }, { maxAge: 3600, staleWhileRevalidate: 600 });
+      }
+
+
       // Catalog data is needed by every remaining branch below
       let catalog;
       try {
@@ -4731,19 +4765,6 @@ export default {
         return jsonResponse({ metas: [] }, { maxAge: 60 });
       }
       
-      // The addon's own rows, from AniList. The stock catalog below only
-      // answers when the rows file has not been uploaded.
-      const ownRows = await loadRows();
-      const ownRow = ownRows ? pickOwnRow(id, extra.genre, ownRows, config) : null;
-      if (ownRow) {
-        const skipOwn = parseInt(extra.skip) || 0;
-        let ownMetas = rowMetas(ownRow.entries, { byId: ownRows.byId, showTitle: !!ownRow.showTitle })
-          .slice(skipOwn, skipOwn + PAGE_SIZE);
-        if (config.rpdbApiKey) ownMetas = ownMetas.map(meta => applyRpdbPoster(meta, config.rpdbApiKey));
-        // An hour: these rows say things like "episode 9 in 2 days".
-        return jsonResponse({ metas: ownMetas }, { maxAge: 3600, staleWhileRevalidate: 600 });
-      }
-
       let catalogResult;
       switch (id) {
         case 'anime-top-rated':
