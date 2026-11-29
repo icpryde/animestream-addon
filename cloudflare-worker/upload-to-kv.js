@@ -57,6 +57,7 @@ const SLIM_FIELDS = [
   'description', 'year', 'season', 'status', 'rating', 'poster',
   'background', 'logo', 'genres', 'episodeCount', 'runtime', 'subtype',
   'countryOfOrigin', 'broadcastDay', 'episodes', 'studios', 'animeType',
+  'popularity', // ranks the Popular Movies row (lib/movies.js)
 ];
 const SLIM_DESC_LEN = 500;
 

@@ -23,6 +23,7 @@ import { readDispatch } from '../lib/db.js';
 import { tokenExpiry, loginNotice, NOTICE_ID } from '../lib/notice.js';
 import { queueAdjustment, readAdjustments, planSetProgress } from '../lib/adjust.js';
 import { NEW_EPISODES, describeLists, watchingEntries } from '../lib/lists.js';
+import { franchiseKey, newMovies, popularMovies, topRatedMovies, upcomingMovies } from '../lib/movies.js';
 import { readLists, metasForCatalog } from '../lib/lists.js';
 
 const tv = (id, episodes, title, sequel, extra = {}) => ({
@@ -554,6 +555,43 @@ await test('the New Episodes row holds only watched shows with an aired episode 
   assert.deepEqual(offered.slice(0, 2), ['Watching', NEW_EPISODES]);
   assert.equal(describeLists(record).find(l => l.name === NEW_EPISODES).count, 2);
   assert.deepEqual(watchingEntries(record).map(w => w.id).sort((a, b) => a - b), [21, 110277, 140960, 154587]);
+});
+
+console.log('\nfilm rows');
+
+await test('film rows: new first, one per franchise, shorts and unreleased left out', async () => {
+  const film = (name, year, extra = {}) => ({ name, year, season: 'summer', status: 'FINISHED', rating: 8, popularity: 50000, runtime: '100 min', ...extra });
+  const films = [
+    film('Demon Slayer: Kimetsu no Yaiba - Mt. Natagumo Arc', 2020, { rating: 8.7, popularity: 90000 }),
+    film('Demon Slayer -Kimetsu no Yaiba- The Movie: Mugen Train', 2020, { rating: 8.6, popularity: 230000 }),
+    film('Demon Slayer: Kimetsu no Yaiba - Infinity Castle', 2025, { rating: 8.8, popularity: 80000 }),
+    film('Your Name.', 2016, { rating: 8.3, popularity: 410000 }),
+    film('A fine film few have seen', 2019, { rating: 9.5, popularity: 200 }),
+    film('A short', 2025, { runtime: '25 min', rating: 9, popularity: 150000 }),
+    film('Winter release', 2026, { season: 'winter', popularity: 1000 }),
+    film('Fall release', 2025, { season: 'fall', popularity: 1000 }),
+    film('Next year', 2027, { status: 'UPCOMING' }),
+    film('Stuck since 2014', 2014, { status: 'ONGOING' }),
+  ];
+  const now = new Date(Date.UTC(2026, 10, 29));
+
+  assert.equal(franchiseKey('Demon Slayer -Kimetsu no Yaiba- The Movie: Mugen Train'), 'demon slayer');
+  assert.equal(franchiseKey('One Piece Film: Red'), franchiseKey('One Piece: Stampede'));
+  assert.equal(franchiseKey('Re:ZERO -Starting Life in Another World- Memory Snow'), 're zero');
+
+  assert.deepEqual(newMovies(films, now).map(f => f.name),
+    ['Winter release', 'Fall release', 'Demon Slayer: Kimetsu no Yaiba - Infinity Castle'], 'this year and last, newest first, no shorts');
+
+  const popular = popularMovies(films).map(f => f.name);
+  assert.deepEqual(popular.slice(0, 2), ['Your Name.', 'Demon Slayer -Kimetsu no Yaiba- The Movie: Mugen Train']);
+  assert.equal(popular.filter(n => n.startsWith('Demon Slayer')).length, 1, 'a franchise appears once');
+  assert.ok(!popular.includes('A short') && !popular.includes('Next year'));
+
+  const top = topRatedMovies(films).map(f => f.name);
+  assert.equal(top[0], 'Demon Slayer: Kimetsu no Yaiba - Infinity Castle', 'the best-rated film of the franchise stands for it');
+  assert.ok(!top.includes('A fine film few have seen'), 'a rating from a handful of people does not rank');
+
+  assert.deepEqual(upcomingMovies(films, now).map(f => f.name), ['Next year']);
 });
 
 console.log('\nlogin reminder');

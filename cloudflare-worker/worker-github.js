@@ -20,6 +20,7 @@ import { checkSyncAuth, buildWork, applyReport } from './lib/sync.js';
 import { LOGO_PNG_BASE64 } from './lib/logo.js';
 import { NOTICE_PNG_BASE64 } from './lib/notice-image.js';
 import { NOTICE_ID, loginNotice, loginState, noticeDetail } from './lib/notice.js';
+import { newMovies, popularMovies, topRatedMovies, upcomingMovies } from './lib/movies.js';
 
 // ===== CONFIGURATION =====
 const GITHUB_RAW_BASE = 'https://raw.githubusercontent.com/Zen0-99/animestream-addon/master/data';
@@ -27,7 +28,7 @@ const CACHE_TTL = 21600; // 6 hours cache for GitHub data (catalog is static, ra
 const CACHE_BUSTER = 'v17'; // Change this to bust cache after catalog updates (also names the KV catalog keys)
 // Folded into edge-cached responses only. Bump when a deploy changes what a
 // cached response says (manifest name, ids, page layout) without new data.
-const RESPONSE_CACHE_VERSION = 'r5';
+const RESPONSE_CACHE_VERSION = 'r6';
 // Part of the icon's address, so apps and browsers fetch a redrawn icon at once.
 const LOGO_VERSION = '2';
 const MANIFEST_CACHE_TTL = 3600; // 1 hour: a renamed or re-versioned addon shows up the same day
@@ -229,7 +230,10 @@ function canonExtra(extraStr) {
   return encodeURIComponent(pairs.join('&'));
 }
 
-const BUILTIN_CATALOG_IDS = new Set(['anime-top-rated', 'anime-season-releases', 'anime-airing', 'anime-movies']);
+const BUILTIN_CATALOG_IDS = new Set([
+  'anime-top-rated', 'anime-season-releases', 'anime-airing', 'anime-movies',
+  'anime-movies-new', 'anime-movies-popular', 'anime-movies-upcoming',
+]);
 const SEARCH_CATALOG_IDS = new Set(['anime-search', 'anime-series-search', 'anime-movies-search']);
 
 /**
@@ -1000,7 +1004,10 @@ const CONFIGURE_HTML = `<!doctype html>
                 <option value="top">Top Rated</option>
                 <option value="season">Season Releases</option>
                 <option value="airing">Currently Airing</option>
-                <option value="movies">Movies</option>
+                <option value="movies">Top Rated Movies</option>
+                <option value="movies_new">New Movies</option>
+                <option value="movies_popular">Popular Movies</option>
+                <option value="movies_upcoming">Upcoming Movies</option>
               </optgroup>
               <optgroup id="anilistListsGroup" label="AniList Lists" style="display:none"></optgroup>
               <optgroup id="malListsGroup" label="MAL Lists" style="display:none" disabled></optgroup>
@@ -1118,7 +1125,8 @@ const CONFIGURE_HTML = `<!doctype html>
     // RPDB element
     const rpdbApiKeyEl = $('#rpdbApiKey');
 
-    const CATALOG_NAMES = { top: 'Top Rated', season: 'Season Releases', airing: 'Currently Airing', movies: 'Movies' };
+    const CATALOG_NAMES = { top: 'Top Rated', season: 'Season Releases', airing: 'Currently Airing', movies: 'Top Rated Movies',
+      movies_new: 'New Movies', movies_popular: 'Popular Movies', movies_upcoming: 'Upcoming Movies' };
     const anilistListsGroup = $('#anilistListsGroup');
     const malListsGroup = $('#malListsGroup');
     
@@ -3246,10 +3254,20 @@ function handleMovies(catalogData, genreFilter, config) {
       filtered.sort((a, b) => (b.rating || 0) - (a.rating || 0));
     }
   } else {
-    filtered.sort((a, b) => (b.rating || 0) - (a.rating || 0));
+    // No filter chosen: the best-rated films, one per franchise (lib/movies.js).
+    // Sorted by rating alone, the row was one franchise many times over.
+    filtered = topRatedMovies(filtered);
   }
   
   return filtered;
+}
+
+/** The other film rows: 'new', 'popular' or 'upcoming' (lib/movies.js). */
+function handleMovieRow(kind, catalogData, config) {
+  const films = catalogData.filter(anime => isMovieType(anime) && !shouldExcludeFromCatalog(anime) && !shouldExcludeByUserPrefs(anime, config));
+  if (kind === 'new') return newMovies(films);
+  if (kind === 'popular') return popularMovies(films);
+  return upcomingMovies(films);
 }
 
 /**
@@ -3581,12 +3599,33 @@ function getManifest(filterOptions, showCounts = true, catalogData = null, selec
     {
       id: 'anime-movies',
       type: 'anime',
-      name: 'Movies',
+      name: 'Top Rated Movies',
       key: 'movies',
       extra: [
         { name: 'genre', options: movieOptions, isRequired: false },
         { name: 'skip', isRequired: false }
       ]
+    },
+    {
+      id: 'anime-movies-new',
+      type: 'anime',
+      name: 'New Movies',
+      key: 'movies_new',
+      extra: [{ name: 'skip', isRequired: false }]
+    },
+    {
+      id: 'anime-movies-popular',
+      type: 'anime',
+      name: 'Popular Movies',
+      key: 'movies_popular',
+      extra: [{ name: 'skip', isRequired: false }]
+    },
+    {
+      id: 'anime-movies-upcoming',
+      type: 'anime',
+      name: 'Upcoming Movies',
+      key: 'movies_upcoming',
+      extra: [{ name: 'skip', isRequired: false }]
     }
   ];
   
@@ -4588,6 +4627,15 @@ export default {
           break;
         case 'anime-movies':
           catalogResult = handleMovies(catalog, extra.genre, config);
+          break;
+        case 'anime-movies-new':
+          catalogResult = handleMovieRow('new', catalog, config);
+          break;
+        case 'anime-movies-popular':
+          catalogResult = handleMovieRow('popular', catalog, config);
+          break;
+        case 'anime-movies-upcoming':
+          catalogResult = handleMovieRow('upcoming', catalog, config);
           break;
         default:
           // Handle user list catalogs (AniList and MAL)
