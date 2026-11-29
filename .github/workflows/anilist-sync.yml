@@ -1,0 +1,48 @@
+name: AniList sync
+
+# The addon runs on Cloudflare, and AniList turns Cloudflare away. This job
+# does the AniList side from GitHub's servers instead: it fetches the lists
+# the addon shows and writes the episodes that were watched (agent/sync.mjs).
+#
+# Needs two repository secrets:
+#   ADDON_URL    the addon's address
+#   SYNC_SECRET  the same value as the worker's SYNC_SECRET
+#
+# The log says only whether a pass finished. What was watched is not printed.
+
+on:
+  schedule:
+    - cron: '3-59/5 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: anilist-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            agent
+            cloudflare-worker/lib
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Check that AniList answers from here (manual runs only)
+        if: github.event_name == 'workflow_dispatch'
+        run: node agent/sync.mjs --probe
+
+      - name: Sync
+        run: node agent/sync.mjs --quiet
+        env:
+          ADDON_URL: ${{ secrets.ADDON_URL }}
+          SYNC_SECRET: ${{ secrets.SYNC_SECRET }}
