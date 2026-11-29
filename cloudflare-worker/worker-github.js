@@ -17,6 +17,8 @@ import { addAccount, removeAccount, getAccount, wantRefresh, noteListsRequested,
 import { requestSyncRun, dispatchConfigured } from './lib/dispatch.js';
 import { checkSyncAuth, buildWork, applyReport } from './lib/sync.js';
 import { LOGO_PNG_BASE64 } from './lib/logo.js';
+import { NOTICE_PNG_BASE64 } from './lib/notice-image.js';
+import { NOTICE_ID, loginNotice, loginState, noticeDetail } from './lib/notice.js';
 
 // ===== CONFIGURATION =====
 const GITHUB_RAW_BASE = 'https://raw.githubusercontent.com/Zen0-99/animestream-addon/master/data';
@@ -1410,8 +1412,11 @@ const CONFIGURE_HTML = `<!doctype html>
     function renderAnilistStatus() {
       if (account) {
         let note = '';
-        if (account.loginExpired) note = ' &middot; <span style="color:#ef4444">AniList login expired, log in again</span>';
+        const daysLeft = account.loginExpiresAt ? Math.ceil((account.loginExpiresAt - Date.now()) / 86400000) : null;
+        if (account.loginExpired || (daysLeft !== null && daysLeft <= 0)) note = ' &middot; <span style="color:#ef4444">AniList login expired, log in again</span>';
+        else if (daysLeft !== null && daysLeft <= 14) note = ' &middot; <span style="color:#eab308">login expires in ' + daysLeft + (daysLeft === 1 ? ' day' : ' days') + ', log in again to renew</span>';
         else if (!account.lists || account.lists.length === 0) note = ' &middot; waiting for the first sync to bring your lists';
+        else if (account.loginExpiresAt) note = ' &middot; login good until ' + new Date(account.loginExpiresAt).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
         anilistStatusEl.innerHTML = '<div class="scrobble-status">' +
           '<span class="icon">&#10003;</span>' +
           '<span>Connected as <span class="user">' + escapeHtml(account.user.name) + '</span>' + note + '</span>' +
@@ -1432,7 +1437,8 @@ const CONFIGURE_HTML = `<!doctype html>
           rerender();
           showToast('AniList disconnected');
         };
-        anilistAuthBtn.style.display = account.loginExpired ? '' : 'none';
+        // The login button comes back once the login has run out or is about to.
+        anilistAuthBtn.style.display = (account.loginExpired || (daysLeft !== null && daysLeft <= 14)) ? '' : 'none';
         trackingBox.style.display = '';
       } else {
         anilistStatusEl.innerHTML = '';
@@ -3369,10 +3375,10 @@ function generateSeasonOptions(filterOptions, currentSeason, showCounts, catalog
 
 // ===== MANIFEST =====
 
-let logoBytes = null;
-function logoResponse() {
-  logoBytes ??= Uint8Array.from(atob(LOGO_PNG_BASE64), c => c.charCodeAt(0));
-  return new Response(logoBytes, {
+const pictureBytes = new Map();
+function pictureResponse(name, base64) {
+  if (!pictureBytes.has(name)) pictureBytes.set(name, Uint8Array.from(atob(base64), c => c.charCodeAt(0)));
+  return new Response(pictureBytes.get(name), {
     headers: {
       'Content-Type': 'image/png',
       'Cache-Control': 'public, max-age=86400',
@@ -4276,7 +4282,9 @@ export default {
     const getCatalog = () => (catalogDataPromise ??= fetchCatalogData());
 
     // The addon's own icon (manifest logo, settings page).
-    if (path === '/logo.png') return logoResponse();
+    if (path === '/logo.png') return pictureResponse('logo', LOGO_PNG_BASE64);
+    // The poster of the "log in again" card (lib/notice.js).
+    if (path === '/notice.png') return pictureResponse('notice', NOTICE_PNG_BASE64);
 
     // Get client IP for rate limiting
     const clientIP = request.headers.get('CF-Connecting-IP') || 
@@ -4413,6 +4421,15 @@ export default {
         if (config.rpdbApiKey) {
           listMetas = listMetas.map(meta => applyRpdbPoster(meta, config.rpdbApiKey));
         }
+        // A login that is about to run out, or has: say so with a card at
+        // the front of the user's first AniList row (one row, not all of them).
+        if (config.userId && listSkip === 0) {
+          const firstRow = (config.selectedCatalogs || []).find(c => c.startsWith('al_'));
+          if (!firstRow || 'anime-anilist-' + firstRow.slice(3) === id) {
+            const notice = loginNotice(await getUserTokens(config.userId, env), { origin: url.origin });
+            if (notice) listMetas.unshift(notice);
+          }
+        }
         return new Response(JSON.stringify({ metas: listMetas }), {
           headers: { ...JSON_HEADERS, 'Cache-Control': 'no-store', 'X-List-State': state }
         });
@@ -4541,6 +4558,9 @@ export default {
     const metaMatch = path.match(/^(?:\/([^\/]+))?\/meta\/([^\/]+)\/(.+)\.json$/);
     if (metaMatch) {
       const [, configStr, type, id] = metaMatch;
+      if (safeDecode(id) === NOTICE_ID) {
+        return jsonResponse({ meta: noticeDetail(url.origin) }, { maxAge: 300 });
+      }
       try {
         const metaConfig = parseConfig(configStr);
         const result = await handleMeta(type, id, getCatalog, () => readLists(env, metaConfig.userId));
@@ -4690,6 +4710,7 @@ export default {
         user: { id: user.anilistUserId, name: user.anilistUser },
         verified: !!user.verified,
         loginExpired: !!user.loginExpired,
+        loginExpiresAt: loginState(user).expiresAt,
         lists: describeLists(record),
         listsFetchedAt: account?.lists_at || null,
         history,

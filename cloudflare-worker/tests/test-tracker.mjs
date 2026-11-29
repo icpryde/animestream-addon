@@ -20,6 +20,7 @@ import { buildWork, applyReport } from '../lib/sync.js';
 import { runSync, runUntilIdle } from '../lib/agent.js';
 import { requestSyncRun } from '../lib/dispatch.js';
 import { readDispatch } from '../lib/db.js';
+import { tokenExpiry, loginNotice, NOTICE_ID } from '../lib/notice.js';
 import { readLists, metasForCatalog } from '../lib/lists.js';
 
 const tv = (id, episodes, title, sequel, extra = {}) => ({
@@ -467,6 +468,34 @@ await test('the worker asks GitHub to start the job, once, and remembers how it 
   const refused = await requestSyncRun(gh, { minGapMs: 0, fetchImpl: github(401) });
   assert.equal(refused.sent, false);
   assert.equal((await readDispatch(env)).status, 'GitHub answered 401', 'an expired token is visible, not silent');
+});
+
+console.log('\nlogin reminder');
+
+await test('a card appears two weeks before the AniList login runs out, and stays once it has', async () => {
+  const DAY = 86400000;
+  const now = Date.UTC(2027, 10, 1);
+  // A login token carries its end date in its middle part, like AniList's.
+  const tokenUntil = at => 'x.' + btoa(JSON.stringify({ sub: '1', exp: Math.floor(at / 1000) })).replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_') + '.y';
+  const card = (user) => loginNotice(user, { origin: 'https://addon.test', now });
+
+  assert.equal(tokenExpiry(tokenUntil(now + 5 * DAY)), now + 5 * DAY);
+  assert.equal(tokenExpiry('not-a-token'), null);
+
+  assert.equal(card({ anilistToken: tokenUntil(now + 200 * DAY) }), null, 'a fresh login shows nothing');
+  assert.equal(card({ anilistToken: tokenUntil(now + 15 * DAY) }), null);
+  assert.equal(card(null), null, 'no login, no card');
+  assert.equal(card({ anilistToken: 'not-a-token' }), null, 'a login with no end date is left alone');
+
+  const soon = card({ anilistToken: tokenUntil(now + 9 * DAY) });
+  assert.equal(soon.id, NOTICE_ID);
+  assert.equal(soon.name, 'AniList login expires in 9 days');
+  assert.match(soon.description, /https:\/\/addon\.test\/configure/);
+  assert.equal(card({ anilistToken: tokenUntil(now + DAY / 2) }).name, 'AniList login expires tomorrow');
+
+  assert.equal(card({ anilistToken: tokenUntil(now - DAY) }).name, 'AniList login expired');
+  // AniList can end a login early (revoked): the sync job flags that.
+  assert.equal(card({ anilistToken: tokenUntil(now + 200 * DAY), loginExpired: true }).name, 'AniList login expired');
 });
 
 console.log(`\n${passed} passed${process.exitCode ? ', with failures' : ''}`);
