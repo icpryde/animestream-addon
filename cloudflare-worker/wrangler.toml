@@ -1,18 +1,38 @@
-name = "animestream-addon"
+name = "animestream-anilist-sync"
 main = "worker-github.js"
-compatibility_date = "2024-01-01"
+compatibility_date = "2024-09-23"
 # account_id configured via wrangler login
 
 [vars]
 ENVIRONMENT = "production"
+# AniList API client id (anilist.co -> Settings -> Developer -> Create New Client).
+# Its Redirect URL must be https://<this worker's address>/configure
+ANILIST_CLIENT_ID = "58400"
+# Optional: lock this instance to your own AniList account(s), comma-separated
+# user ids. Empty = anyone who finds the address can connect their own account.
+ALLOWED_ANILIST_USERS = "595782"
 
-# KV namespace for storing user account tokens (AniList/MAL user-list catalogs)
+# No cron: AniList blocks Cloudflare, so the AniList work is done by the sync
+# job (agent/sync.mjs) running somewhere else. An empty list removes the
+# trigger an earlier deploy created.
+[triggers]
+crons = []
+
+# Database for accounts, the queue of plays waiting to be written, and the log.
+# Create your own with `wrangler d1 create animestream-sync` and put the id here.
+[[d1_databases]]
+binding = "DB"
+database_name = "animestream-sync"
+database_id = "31f85691-86af-4174-ab18-002ecad114d9"
+
+# KV namespace for accounts: the AniList login and the stored copy of the lists.
+# Create your own with `wrangler kv namespace create USER_TOKENS` and put the id here.
 [[kv_namespaces]]
 binding = "USER_TOKENS"
-id = "928dc36173b84dd8bee471aecaf69a8d"
+id = "77e5c377cd2a45d18986f49a9c0e0ed4"
 
-# KV namespace for catalog data + API response caching (reduces subrequests to external APIs)
-# Keys: catalog:v{N}, filters:v{N}, aa:search:*, aa:details:*, cm:meta:*, hl:ids:*, hl:imdb:*
+# KV namespace for catalog data.
+# Create your own with `wrangler kv namespace create API_CACHE` and put the id here.
 [[kv_namespaces]]
 binding = "API_CACHE"
-id = "cd4c8644874547f18a077cc646eda3d6"
+id = "de07837537f94b1ea03882f6c73f6071"

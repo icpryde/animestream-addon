@@ -28,7 +28,19 @@ const { execSync } = require('child_process');
 
 const WORKER_DIR = __dirname;
 const DATA_DIR = path.join(__dirname, '..', 'data');
-const NAMESPACE_ID = 'cd4c8644874547f18a077cc646eda3d6';
+// The API_CACHE namespace id comes from wrangler.toml, so the script uploads
+// to whichever Cloudflare account this checkout deploys to.
+function readNamespaceId() {
+  const toml = fs.readFileSync(path.join(WORKER_DIR, 'wrangler.toml'), 'utf-8');
+  const match = toml.match(/binding\s*=\s*"API_CACHE"\s*\n\s*id\s*=\s*"([0-9a-f]{32})"/);
+  if (!match) {
+    console.error('No API_CACHE namespace id in wrangler.toml. Create one with:');
+    console.error('  npx wrangler kv namespace create API_CACHE');
+    process.exit(1);
+  }
+  return match[1];
+}
+const NAMESPACE_ID = readNamespaceId();
 
 // Must match CACHE_BUSTER in worker-github.js
 const CACHE_BUSTER = 'v17';

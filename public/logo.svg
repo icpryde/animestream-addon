@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <radialGradient id="bg" cx="256" cy="250" r="380" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#33200f"/>
+      <stop offset="0.45" stop-color="#1a110b"/>
+      <stop offset="1" stop-color="#090706"/>
+    </radialGradient>
+    <clipPath id="sq"><rect width="512" height="512" rx="116"/></clipPath>
+    <clipPath id="tubeClip"><path d="M142,386 L142,176 A114,114 0 0 1 245,62.5 C246,46 250,36 256,36 C262,36 266,46 267,62.5 A114,114 0 0 1 370,176 L370,386 Q370,402 354,402 L158,402 Q142,402 142,386 Z"/></clipPath>
+    <radialGradient id="spill" cx="256" cy="262" r="230" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ff7a1a" stop-opacity="0.34"/>
+      <stop offset="0.55" stop-color="#ff6a10" stop-opacity="0.10"/>
+      <stop offset="1" stop-color="#ff5a00" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="inner" cx="256" cy="262" r="185" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ff8a2a" stop-opacity="0.50"/>
+      <stop offset="0.6" stop-color="#ff6a14" stop-opacity="0.16"/>
+      <stop offset="1" stop-color="#ff5a00" stop-opacity="0.04"/>
+    </radialGradient>
+    <linearGradient id="glass" x1="142" x2="370" y1="0" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#fff" stop-opacity="0.20"/>
+      <stop offset="0.16" stop-color="#fff" stop-opacity="0.03"/>
+      <stop offset="0.78" stop-color="#fff" stop-opacity="0.02"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="0.14"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" x2="0" y1="36" y2="402" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#fff3e6" stop-opacity="0.85"/>
+      <stop offset="1" stop-color="#fff3e6" stop-opacity="0.38"/>
+    </linearGradient>
+    <linearGradient id="base" x1="0" x2="0" y1="398" y2="446" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#63503f"/>
+      <stop offset="1" stop-color="#2a1f18"/>
+    </linearGradient>
+    <linearGradient id="pin" x1="0" x2="0" y1="444" y2="476" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#7a6858"/>
+      <stop offset="1" stop-color="#b9a593"/>
+    </linearGradient>
+    <pattern id="mesh" width="13.856" height="24.0" patternUnits="userSpaceOnUse" x="2" y="6">
+      <path d="M6.93,0 L13.86,4.0 L13.86,12.0 L6.93,16.0 L0,12.0 L0,4.0 Z M6.93,16.0 L6.93,24.0" fill="none" stroke="#ffc08a" stroke-opacity="0.16" stroke-width="1"/>
+    </pattern>
+    <filter id="glow" x="-80%" y="-80%" width="260%" height="260%">
+      <feGaussianBlur in="SourceGraphic" stdDeviation="22" result="b1"/>
+      <feGaussianBlur in="SourceGraphic" stdDeviation="8" result="b2"/>
+      <feGaussianBlur in="SourceGraphic" stdDeviation="2.4" result="b3"/>
+      <feMerge><feMergeNode in="b1"/><feMergeNode in="b2"/><feMergeNode in="b3"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <filter id="soft"><feGaussianBlur stdDeviation="2.2"/></filter>
+    <filter id="softer"><feGaussianBlur stdDeviation="7"/></filter>
+  </defs>
+
+  <g clip-path="url(#sq)">
+    <rect width="512" height="512" fill="url(#bg)"/>
+    <circle cx="256" cy="262" r="230" fill="url(#spill)"/>
+
+    <!-- pins, shadow, socket -->
+    <ellipse cx="256" cy="486" rx="130" ry="7" fill="#000" opacity="0.55" filter="url(#softer)"/>
+    <g fill="url(#pin)">
+      <rect x="159" y="442" width="10" height="38" rx="5"/><rect x="205" y="442" width="10" height="38" rx="5"/>
+      <rect x="251" y="442" width="10" height="38" rx="5"/><rect x="297" y="442" width="10" height="38" rx="5"/>
+      <rect x="343" y="442" width="10" height="38" rx="5"/>
+    </g>
+    <rect x="112" y="396" width="288" height="52" rx="14" fill="url(#base)"/>
+    <rect x="112" y="396" width="288" height="9" rx="4.5" fill="#ffe2c4" opacity="0.20"/>
+    <ellipse cx="256" cy="400" rx="104" ry="6" fill="#ff8a2a" opacity="0.55" filter="url(#softer)"/>
+
+    <!-- inside the tube -->
+    <path d="M142,386 L142,176 A114,114 0 0 1 245,62.5 C246,46 250,36 256,36 C262,36 266,46 267,62.5 A114,114 0 0 1 370,176 L370,386 Q370,402 354,402 L158,402 Q142,402 142,386 Z" fill="#080503" fill-opacity="0.55"/>
+    <g clip-path="url(#tubeClip)">
+      <rect x="130" y="30" width="252" height="380" fill="url(#inner)"/>
+      <!-- lead wires and the mica disc they pass through -->
+      <g stroke="#ffe3c8" stroke-opacity="0.26" stroke-width="2">
+        <path d="M192,402 V368 M224,402 V368 M256,402 V368 M288,402 V368 M320,402 V368"/>
+      </g>
+      <ellipse cx="256" cy="368" rx="92" ry="8" fill="#ffe9d6" fill-opacity="0.13" stroke="#ffe9d6" stroke-opacity="0.22"/>
+      <!-- unlit cathodes stacked behind the lit one -->
+      <text x="249" y="352" fill="#c8763c" fill-opacity="0.26" font-family="Helvetica Neue" font-weight="100" font-size="262" text-anchor="middle">8</text>
+      <text x="264" y="352" fill="#c8763c" fill-opacity="0.26" font-family="Helvetica Neue" font-weight="100" font-size="262" text-anchor="middle">3</text>
+      <text x="256" y="352" fill="#c8763c" fill-opacity="0.26" font-family="Helvetica Neue" font-weight="100" font-size="262" text-anchor="middle">0</text>
+      
+      <g filter="url(#glow)">
+        <text x="244" y="352" font-family="Helvetica Neue" font-weight="300" font-size="262" text-anchor="middle" fill="#ff9440" stroke="#ff9440" stroke-width="6">1</text>
+        <circle cx="326" cy="340" r="12" fill="#ff9440"/>
+      </g>
+      <text x="244" y="352" font-family="Helvetica Neue" font-weight="200" font-size="262" text-anchor="middle" fill="#ffe7cc">1</text>
+      <circle cx="326" cy="340" r="6" fill="#ffe7cc"/>
+      <!-- anode mesh in front -->
+      <path d="M166,368 L166,180 A90,90 0 0 1 346,180 L346,368 Z" fill="url(#mesh)"/>
+    </g>
+
+    <!-- glass -->
+    <path d="M142,386 L142,176 A114,114 0 0 1 245,62.5 C246,46 250,36 256,36 C262,36 266,46 267,62.5 A114,114 0 0 1 370,176 L370,386 Q370,402 354,402 L158,402 Q142,402 142,386 Z" fill="url(#glass)"/>
+    <path d="M142,386 L142,176 A114,114 0 0 1 245,62.5 C246,46 250,36 256,36 C262,36 266,46 267,62.5 A114,114 0 0 1 370,176 L370,386 Q370,402 354,402 L158,402 Q142,402 142,386 Z" fill="none" stroke="url(#rim)" stroke-width="6" stroke-linejoin="round"/>
+    <path d="M162,340 L162,184 Q163,138 194,104" fill="none" stroke="#fff" stroke-opacity="0.30" stroke-width="7" stroke-linecap="round" filter="url(#soft)"/>
+    <ellipse cx="208" cy="116" rx="9" ry="23" transform="rotate(42 208 116)" fill="#fff" opacity="0.38" filter="url(#soft)"/>
+    <path d="M353,348 L353,188" fill="none" stroke="#fff" stroke-opacity="0.13" stroke-width="3" stroke-linecap="round"/>
+  </g>
+</svg>

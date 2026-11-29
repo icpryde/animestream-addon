@@ -1,15 +1,32 @@
 /**
- * AnimeStream Stremio Addon - Cloudflare Worker (GitHub-backed)
- * 
+ * AniList Reading Steiner - Stremio / Nuvio addon on a Cloudflare Worker
+ *
+ * AniList lists as catalogs, plus episode progress written back to AniList.
+ * Based on AnimeStream by Zen0-99 (github.com/Zen0-99/animestream-addon),
+ * which this file still shares its catalog code with.
+ *
  * A lightweight serverless Stremio addon that fetches catalog data from GitHub.
  * No embedded data - stays under Cloudflare's 1MB limit easily.
  */
 
+import { mapInfo, resolveVideo } from './lib/idmap.js';
+import { readLists, deleteLists, metasForCatalog, describeLists } from './lib/lists.js';
+import { recordPlay, readQueue } from './lib/tracker.js';
+import { buildFallbackMeta, parseMetaId } from './lib/meta.js';
+import { addAccount, removeAccount, getAccount, wantRefresh, noteListsRequested, readHistory, agentLastSeen } from './lib/db.js';
+import { checkSyncAuth, buildWork, applyReport } from './lib/sync.js';
+import { LOGO_PNG_BASE64 } from './lib/logo.js';
+
 // ===== CONFIGURATION =====
 const GITHUB_RAW_BASE = 'https://raw.githubusercontent.com/Zen0-99/animestream-addon/master/data';
 const CACHE_TTL = 21600; // 6 hours cache for GitHub data (catalog is static, rarely updates)
-const CACHE_BUSTER = 'v17'; // Change this to bust cache after catalog updates
-const MANIFEST_CACHE_TTL = 86400; // 24 hours for manifest (rarely changes)
+const CACHE_BUSTER = 'v17'; // Change this to bust cache after catalog updates (also names the KV catalog keys)
+// Folded into edge-cached responses only. Bump when a deploy changes what a
+// cached response says (manifest name, ids, page layout) without new data.
+const RESPONSE_CACHE_VERSION = 'r3';
+// Part of the icon's address, so apps and browsers fetch a redrawn icon at once.
+const LOGO_VERSION = '2';
+const MANIFEST_CACHE_TTL = 3600; // 1 hour: a renamed or re-versioned addon shows up the same day
 const CATALOG_HTTP_CACHE = 21600; // 6 hours HTTP cache for catalog responses (static content)
 const META_HTTP_CACHE = 3600; // 1 hour HTTP cache for meta responses
 
@@ -218,7 +235,7 @@ const SEARCH_CATALOG_IDS = new Set(['anime-search', 'anime-series-search', 'anim
  * output into the key, so users with different tokens still share hits.
  */
 function edgeResponseCacheKey(path) {
-  const base = `${EDGE_CACHE_BASE}/r/${CACHE_BUSTER}`;
+  const base = `${EDGE_CACHE_BASE}/r/${CACHE_BUSTER}-${RESPONSE_CACHE_VERSION}`;
 
   // Meta: response ignores config entirely → strip it for cross-user hits
   const metaMatch = path.match(/^(?:\/([^\/]+))?\/meta\/([^\/]+)\/(.+)\.json$/);
@@ -288,7 +305,7 @@ function edgeResponsePut(cacheKey, response) {
 // In-memory cache to reduce KV reads (tokens are read frequently during playback)
 // Cache TTL: 5 minutes - balance between freshness and KV usage
 const userTokenCache = new Map();
-const USER_TOKEN_CACHE_TTL = 300000; // 5 minutes
+const USER_TOKEN_CACHE_TTL = 60000; // 1 minute
 const MAX_USER_TOKEN_CACHE_ENTRIES = 200;
 
 // Helper to get user tokens (with in-memory cache to reduce KV reads)
@@ -343,6 +360,45 @@ function generateUserId(anilistUser, malUser) {
   if (malUser?.id) return `mal_${malUser.id}`;
   // Fallback: random ID
   return `u_${Math.random().toString(36).substring(2, 10)}`;
+}
+
+// ===== ANILIST SYNC (lists + episode tracking) =====
+// An install is identified by a random key, not by the AniList user id. The
+// id is public (it is in every profile URL), so a key built from it would let
+// anyone who knows your username read your lists and write to your account
+// through this addon.
+function newInstallKey() {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return 'k_' + Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+}
+
+// Episodes per season as Stremio shows them, for shows AniList numbers
+// absolutely (One Piece: season 21 episode 5 is episode 895).
+async function cinemetaSeasonCounts(imdbId) {
+  const meta = await fetchCinemetaMeta(imdbId, 'series');
+  if (!meta?.videos?.length) return null;
+  const counts = {};
+  for (const v of meta.videos) {
+    const ep = v.episode ?? v.number;
+    if (v.season > 0 && ep > 0) counts[v.season] = Math.max(counts[v.season] || 0, ep);
+  }
+  return counts;
+}
+
+function trackerDeps() {
+  return { seasonCounts: cinemetaSeasonCounts };
+}
+
+async function deleteUserTokens(userId, env) {
+  userTokenCache.delete(userId);
+  if (env?.USER_TOKENS) await env.USER_TOKENS.delete(userId);
+}
+
+// Optional lock for a personal instance: ALLOWED_ANILIST_USERS="595782,123".
+function anilistUserAllowed(env, viewerId) {
+  const allowed = String(env.ALLOWED_ANILIST_USERS || '').split(',').map(v => v.trim()).filter(Boolean);
+  return allowed.length === 0 || allowed.includes(String(viewerId));
 }
 
 // ===== CONSTANTS =====
@@ -720,48 +776,6 @@ async function findParentMalIdRecursive(malId, anilistId, depth) {
   }
 }
 
-// ===== ANILIST SCROBBLING API =====
-// Based on syncribullet: https://github.com/aliyss/syncribullet/blob/main/src/utils/receivers/anilist/api/sync.ts
-
-/**
- * Get current user info from AniList
- * @param {string} accessToken - AniList OAuth access token
- * @returns {Promise<Object>} User info { id, name }
- */
-async function getAnilistCurrentUser(accessToken) {
-  const query = `
-    query {
-      Viewer {
-        id
-        name
-        avatar { large medium }
-      }
-    }
-  `;
-  
-  try {
-    const response = await fetch(ANILIST_API_BASE, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Accept': 'application/json',
-        'Authorization': `Bearer ${accessToken}`
-      },
-      body: JSON.stringify({ query })
-    });
-    
-    if (!response.ok) {
-      throw new Error(`AniList API error: ${response.status}`);
-    }
-    
-    const data = await response.json();
-    return data.data?.Viewer || null;
-  } catch (error) {
-    console.error('[AniList] Error fetching current user:', error.message);
-    return null;
-  }
-}
-
 const PAGE_SIZE = 100;
 
 // Configure page HTML (embedded for serverless deployment)
@@ -769,9 +783,9 @@ const CONFIGURE_HTML = `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>AnimeStream Configuration</title>
+<title>AniList Reading Steiner</title>
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<link rel="icon" type="image/png" href="https://raw.githubusercontent.com/Zen0-99/animestream-addon/master/public/logo.png">
+<link rel="icon" type="image/png" href="/logo.png?v=__LOGO_VERSION__">
 <style>
   *,*::before,*::after{box-sizing:border-box}
   :root{
@@ -873,8 +887,9 @@ const CONFIGURE_HTML = `<!doctype html>
 <body>
   <div class="wrap">
     <div class="card">
-      <h1>AnimeStream</h1>
-      <p class="subtle">Configure your anime addon settings</p>
+      <img src="/logo.png?v=__LOGO_VERSION__" alt="" width="84" height="84" style="display:block;margin:0 auto 14px;border-radius:19px">
+      <h1>AniList Reading Steiner</h1>
+      <p class="subtle">Your AniList lists and episode tracking, for Stremio and Nuvio</p>
 
       <!-- CATALOG CONFIG -->
       <div id="catalogConfigTab" class="tab-content active">
@@ -931,20 +946,40 @@ const CONFIGURE_HTML = `<!doctype html>
         </div>
 
         <div>
-          <div class="section-title">Connect Accounts</div>
+          <div class="section-title">AniList Account</div>
+          <button id="anilistAuthBtn" class="btn btn-sm btn-outline" style="width:100%" type="button">Login with AniList</button>
+          <div id="anilistStatus"></div>
+          <div id="anilistSetupNote" class="help" style="display:none"></div>
+          <div class="help">Connecting adds your AniList lists as catalogs and keeps your episode progress up to date as you watch.
+            <a href="#" id="anilistTokenToggle" style="color:#c9a0ff">Paste a token instead</a></div>
+          <div id="anilistTokenRow" class="lang-controls" style="grid-template-columns:1fr auto;display:none;margin-top:8px">
+            <input id="anilistTokenInput" type="password" class="control" placeholder="AniList access token" autocomplete="off" />
+            <button class="btn btn-sm btn-outline" id="anilistTokenBtn" type="button">Connect</button>
+          </div>
+        </div>
+
+        <div id="trackingBox" style="display:none">
+          <div class="section-title">Episode Tracking</div>
           <div class="scrobble-row">
-            <div style="flex:1">
-              <label>AniList</label>
-              <button id="anilistAuthBtn" class="btn btn-sm btn-outline" style="width:100%" type="button">Login with AniList</button>
-              <div id="anilistStatus"></div>
+            <div>
+              <label for="watchDelay">Update AniList</label>
+              <select id="watchDelay" class="control" size="1" style="width:100%">
+                <option value="0">As soon as an episode starts</option>
+                <option value="2">2 minutes after it starts</option>
+                <option value="5">5 minutes after it starts</option>
+                <option value="10">10 minutes after it starts</option>
+                <option value="15">15 minutes after it starts</option>
+                <option value="20">20 minutes after it starts</option>
+              </select>
+              <div class="help">Waiting a few minutes means an episode opened by mistake is not counted: opening a different episode of the same show in that time replaces it.</div>
             </div>
-            <div style="flex:1">
-              <label>MyAnimeList</label>
-              <button id="malAuthBtn" class="btn btn-sm btn-outline" style="width:100%" type="button">Login with MAL</button>
-              <div id="malStatus"></div>
+            <div>
+              <label><input id="onlyListed" type="checkbox" style="margin-right:8px" />Only update shows already on my list</label>
+              <div class="help">Off: a show you start watching is added to Watching. On: shows that are not on any of your AniList lists are left alone.</div>
             </div>
           </div>
-          <div class="help">Connect your accounts to sync watch progress and access your anime lists as catalogs.</div>
+          <div class="section-title" style="font-size:14px;margin:16px 0 8px">Recent activity <a href="#" id="activityRefresh" style="color:#c9a0ff;font-weight:400;margin-left:8px">Refresh</a></div>
+          <div id="activity" class="help" style="font-size:13px;line-height:1.7"></div>
         </div>
 
         <div>
@@ -959,7 +994,7 @@ const CONFIGURE_HTML = `<!doctype html>
                 <option value="movies">Movies</option>
               </optgroup>
               <optgroup id="anilistListsGroup" label="AniList Lists" style="display:none"></optgroup>
-              <optgroup id="malListsGroup" label="MAL Lists" style="display:none"></optgroup>
+              <optgroup id="malListsGroup" label="MAL Lists" style="display:none" disabled></optgroup>
             </select>
             <button class="btn btn-sm btn-outline" id="catalogClear" type="button">Reset</button>
           </div>
@@ -1002,7 +1037,7 @@ const CONFIGURE_HTML = `<!doctype html>
     </div>
 
     <div style="text-align:center;margin-top:24px;color:var(--muted);font-size:13px">
-      AnimeStream v1.3.3 • 7,000+ anime • RAW + Debrid + Soft Subtitles
+      AniList Reading Steiner v2.1 • catalogs, AniList lists and episode tracking • based on AnimeStream by Zen0-99
     </div>
   </div>
 
@@ -1025,7 +1060,10 @@ const CONFIGURE_HTML = `<!doctype html>
       minRuntime: 0,
       // User lists from connected accounts
       anilistLists: [],
-      malLists: []
+      malLists: [],
+      // Episode tracking
+      watchDelay: 5,
+      onlyListed: false
     };
     
     function persist() { localStorage.setItem('animestream_config', JSON.stringify(state)); }
@@ -1036,7 +1074,8 @@ const CONFIGURE_HTML = `<!doctype html>
     const pathMatch = window.location.pathname.match(/^\\/([^\\/]+)\\/configure/);
     if (pathMatch) {
       const configStr = decodeURIComponent(pathMatch[1]);
-      configStr.split('&').forEach(part => {
+      // The install URL joins settings with "|"; older ones used "&".
+      configStr.split(/[|&]/).forEach(part => {
         const [key, value] = part.split('=');
         if (key === 'showCounts') state.showCounts = value !== '0';
         if (key === 'excludeLongRunning') state.excludeLongRunning = value === '1';
@@ -1045,6 +1084,8 @@ const CONFIGURE_HTML = `<!doctype html>
         if (key === 'rp' && value) state.rpdbApiKey = decodeURIComponent(value);
         if (key === 'co' && value) state.contentOrigins = value.split(',').map(o => o.trim().toUpperCase()).filter(Boolean);
         if (key === 'minrt' && value) { const rt = parseInt(value, 10); if (!isNaN(rt) && rt >= 0) state.minRuntime = rt; }
+        if (key === 'wd' && value) { const wd = parseInt(value, 10); if (!isNaN(wd) && wd >= 0) state.watchDelay = wd; }
+        if (key === 'ol') state.onlyListed = value === '1';
       });
       persist();
     }
@@ -1198,8 +1239,6 @@ const CONFIGURE_HTML = `<!doctype html>
     
     renderCatalogPills();
     updateCatalogDropdownWithUserLists();
-    
-    updateTorrentPrefsVisibility();
 
     // ===== CONTENT ORIGIN PILLS =====
     const ORIGIN_NAMES = { JP: 'Japan (JP)', CN: 'China (CN)', KR: 'Korea (KR)', TW: 'Taiwan (TW)' };
@@ -1282,32 +1321,101 @@ const CONFIGURE_HTML = `<!doctype html>
     wireToggle('toggleShowCounts', showCountsEl);
     wireToggle('toggleExcludeLongRunning', excludeLongRunningEl);
     
-    // ===== ANILIST SCROBBLING =====
-    const ANILIST_CLIENT_ID = '34748'; // Hardcoded - users don't need to create apps
+    // ===== ANILIST ACCOUNT =====
+    // Filled in by the server from its ANILIST_CLIENT_ID setting.
+    const ANILIST_CLIENT_ID = '__ANILIST_CLIENT_ID__';
     const anilistAuthBtn = $('#anilistAuthBtn');
-    // anilistStatusEl already declared above
-    let anilistToken = localStorage.getItem('animestream_anilist_token') || '';
-    let anilistUser = null;
-    let anilistUserId = null;
-    
+    const anilistSetupNote = $('#anilistSetupNote');
+    const anilistTokenToggle = $('#anilistTokenToggle');
+    const anilistTokenRow = $('#anilistTokenRow');
+    const anilistTokenInput = $('#anilistTokenInput');
+    const anilistTokenBtn = $('#anilistTokenBtn');
+    const trackingBox = $('#trackingBox');
+    const watchDelayEl = $('#watchDelay');
+    const onlyListedEl = $('#onlyListed');
+    const activityEl = $('#activity');
+    const activityRefresh = $('#activityRefresh');
+    // Account state from the server: { user, lists, history, pending }
+    let account = null;
+
+    function escapeHtml(text) {
+      const d = document.createElement('div');
+      d.textContent = text == null ? '' : String(text);
+      return d.innerHTML;
+    }
+
+    function timeAgo(ms) {
+      const mins = Math.round((Date.now() - ms) / 60000);
+      if (mins < 1) return 'just now';
+      if (mins < 60) return mins + ' min ago';
+      const hours = Math.round(mins / 60);
+      if (hours < 48) return hours + ' h ago';
+      return Math.round(hours / 24) + ' days ago';
+    }
+
+    const REASONS = {
+      'already-completed': 'already completed on AniList',
+      'not-on-list': 'not on your list',
+      'season-not-mapped': 'this season is not in the id map yet',
+      'no-season-counts': 'could not read the season list',
+      'episode-out-of-range': 'episode number is past the end of the show',
+      'episode-not-aired': 'AniList says this episode has not aired',
+      'entry-not-found': 'no AniList entry found',
+      'no-anilist-login': 'no AniList login stored',
+      'anilist-login-expired': 'AniList login expired, log in again'
+    };
+
+    function renderActivity() {
+      if (!account) { activityEl.innerHTML = ''; return; }
+      const rows = [];
+      // The sync job is the part that talks to AniList. If it has not checked
+      // in for a while, updates and list refreshes are waiting for it.
+      if (!account.syncLastSeen) {
+        rows.push('<div><span style="color:#ef4444">&#9679;</span> The sync job has never run. Lists and updates start once it does.</div>');
+      } else if (Date.now() - account.syncLastSeen > 15 * 60000) {
+        rows.push('<div><span style="color:#eab308">&#9679;</span> The sync job last ran ' + timeAgo(account.syncLastSeen) + '. Updates are queued and will be written when it runs again.</div>');
+      } else {
+        rows.push('<div style="opacity:.7">Sync job ran ' + timeAgo(account.syncLastSeen) + (account.listsFetchedAt ? ' &middot; lists from AniList ' + timeAgo(account.listsFetchedAt) : '') + '</div>');
+      }
+      (account.pending || []).forEach(q => {
+        const mins = Math.max(0, Math.ceil((q.dueAt - Date.now()) / 60000));
+        const when = q.tries ? 'retry ' + q.tries + ' in ' + mins + ' min (' + escapeHtml(q.lastError) + ')' : (mins ? 'updates in about ' + mins + ' min' : 'updating');
+        rows.push('<div>&#9203; ' + escapeHtml(q.videoId) + ' &middot; ' + when + '</div>');
+      });
+      (account.history || []).forEach(h => {
+        if (h.result === 'updated') {
+          const total = h.total ? '/' + h.total : '';
+          const done = h.status === 'COMPLETED' ? ' &middot; completed' : '';
+          rows.push('<div><span style="color:#22c55e">&#10003;</span> ' + escapeHtml(h.title) + ' &middot; episode ' + h.episode + total + done + ' <span style="opacity:.6">' + timeAgo(h.at) + '</span></div>');
+        } else {
+          const why = REASONS[h.reason] || h.reason || h.result;
+          const name = h.title ? h.title + (h.episode ? ' episode ' + h.episode : '') : h.videoId;
+          const color = h.result === 'failed' ? '#ef4444' : '#eab308';
+          rows.push('<div><span style="color:' + color + '">&#9679;</span> ' + escapeHtml(name) + ' &middot; not updated: ' + escapeHtml(why) + ' <span style="opacity:.6">' + timeAgo(h.at) + '</span></div>');
+        }
+      });
+      if (rows.length === 1) rows.push('<div>Nothing tracked yet. Play an episode and it will show up here.</div>');
+      activityEl.innerHTML = rows.join('');
+    }
+
     function renderAnilistStatus() {
-      if (anilistUser && anilistToken) {
+      if (account) {
+        let note = '';
+        if (account.loginExpired) note = ' &middot; <span style="color:#ef4444">AniList login expired, log in again</span>';
+        else if (!account.lists || account.lists.length === 0) note = ' &middot; waiting for the first sync to bring your lists';
         anilistStatusEl.innerHTML = '<div class="scrobble-status">' +
-          '<span class="icon">✓</span>' +
-          '<span>Connected as <span class="user">' + anilistUser + '</span></span>' +
+          '<span class="icon">&#10003;</span>' +
+          '<span>Connected as <span class="user">' + escapeHtml(account.user.name) + '</span>' + note + '</span>' +
           '<button class="disconnect" id="anilistDisconnect">Disconnect</button></div>';
-        
         $('#anilistDisconnect').onclick = async () => {
-          if (state.userId) {
-            try { await fetch('/api/user/' + state.userId + '/disconnect', { method: 'POST', body: JSON.stringify({ service: 'anilist' }) }); } catch {}
-          }
-          localStorage.removeItem('animestream_anilist_token');
-          anilistToken = '';
-          anilistUser = null;
-          anilistUserId = null;
+          try {
+            await fetch('/api/disconnect', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key: state.userId }) });
+          } catch {}
+          account = null;
+          state.userId = '';
           state.anilistLists = [];
-          // Remove anilist catalogs from selection
           state.selectedCatalogs = state.selectedCatalogs.filter(c => !c.startsWith('al_'));
+          if (state.selectedCatalogs.length === 0) state.selectedCatalogs = ['top', 'season', 'airing', 'movies'];
           persist();
           renderAnilistStatus();
           updateCatalogDropdownWithUserLists();
@@ -1315,291 +1423,145 @@ const CONFIGURE_HTML = `<!doctype html>
           rerender();
           showToast('AniList disconnected');
         };
-        anilistAuthBtn.style.display = 'none';
+        anilistAuthBtn.style.display = account.loginExpired ? '' : 'none';
+        trackingBox.style.display = '';
       } else {
         anilistStatusEl.innerHTML = '';
         anilistAuthBtn.style.display = '';
+        trackingBox.style.display = 'none';
       }
+      // The "no app id" note only matters while there is a login button to explain.
+      anilistSetupNote.style.display = (!account && !ANILIST_CLIENT_ID) ? '' : 'none';
+      renderActivity();
     }
-    
-    // Check existing token validity and save to server
-    async function checkAnilistConnection() {
-      if (!anilistToken) {
-        renderAnilistStatus();
-        return;
-      }
-      
+
+    // Ask the server what it knows about this install key.
+    async function loadAccount(refresh) {
+      if (!state.userId) { account = null; renderAnilistStatus(); return; }
       try {
-        const res = await fetch('/api/anilist/user', {
-          headers: { 'Authorization': 'Bearer ' + anilistToken }
-        });
+        const res = await fetch('/api/account?uid=' + encodeURIComponent(state.userId) + (refresh ? '&refresh=1' : ''));
         const data = await res.json();
-        if (data.user && data.user.name) {
-          anilistUser = data.user.name;
-          anilistUserId = data.user.id;
-          
-          // Generate user ID if not exists and save tokens to server
-          if (!state.userId && anilistUserId) {
-            state.userId = 'al_' + anilistUserId;
+        if (data.connected) {
+          account = data;
+          const hadLists = state.anilistLists && state.anilistLists.length > 0;
+          // An empty answer while AniList is unreachable must not wipe the
+          // list names this page already knows.
+          if (data.lists && data.lists.length > 0) {
+            state.anilistLists = data.lists;
             persist();
+            updateCatalogDropdownWithUserLists();
+            if (!hadLists) highlightCatalogPicker();
           }
-          
-          // Save tokens to server for scrobbling
-          await saveTokensToServer();
-          
-          // Fetch user's anime lists
-          await fetchAnilistLists();
-        } else {
-          localStorage.removeItem('animestream_anilist_token');
-          anilistToken = '';
+        } else if (res.ok) {
+          // The key is unknown to this server (new deployment, or disconnected elsewhere).
+          account = null;
+          state.userId = '';
+          persist();
         }
       } catch {}
       renderAnilistStatus();
+      renderCatalogPills();
       rerender();
     }
-    
-    // Fetch AniList user's custom lists
-    async function fetchAnilistLists() {
-      if (!anilistToken || !anilistUser) return;
+
+    async function connectWithToken(token) {
+      showToast('Connecting to AniList...');
+      // Ask AniList from this browser who the token belongs to. The server
+      // cannot: AniList blocks requests coming from Cloudflare.
+      let viewer = null;
+      let anilistSaid = '';
       try {
-        const res = await fetch('/api/anilist/lists', {
-          headers: { 'Authorization': 'Bearer ' + anilistToken }
-        });
-        const data = await res.json();
-        if (data.lists && data.lists.length > 0) {
-          const hadLists = state.anilistLists && state.anilistLists.length > 0;
-          state.anilistLists = data.lists;
-          persist();
-          updateCatalogDropdownWithUserLists();
-          // Highlight if new lists appeared
-          if (!hadLists) highlightCatalogPicker();
-        }
-      } catch (err) {
-        console.error('Failed to fetch AniList lists:', err);
-      }
-    }
-    
-    // Save tokens to server (KV storage)
-    async function saveTokensToServer() {
-      if (!state.userId) return;
-      
-      const tokens = {};
-      if (anilistToken) tokens.anilistToken = anilistToken;
-      if (anilistUserId) tokens.anilistUserId = anilistUserId;
-      if (anilistUser) tokens.anilistUser = anilistUser;
-      if (malToken) tokens.malToken = malToken;
-      if (malUser) tokens.malUser = malUser;
-      
-      try {
-        await fetch('/api/user/' + state.userId + '/tokens', {
+        const r = await fetch('https://graphql.anilist.co', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(tokens)
+          headers: { 'Content-Type': 'application/json', 'Accept': 'application/json', 'Authorization': 'Bearer ' + token },
+          body: JSON.stringify({ query: 'query { Viewer { id name } }' })
         });
+        const j = await r.json();
+        viewer = (j && j.data && j.data.Viewer) || null;
+        if (!viewer && j && j.errors && j.errors[0]) anilistSaid = j.errors[0].message;
       } catch (err) {
-        console.error('Failed to save tokens:', err);
+        anilistSaid = 'could not reach AniList';
       }
-    }
-    
-    function startAnilistAuth() {
-      // Redirect to AniList OAuth - will redirect back with token in URL hash
-      const authUrl = 'https://anilist.co/api/v2/oauth/authorize?client_id=' + ANILIST_CLIENT_ID + '&response_type=token';
-      window.location.href = authUrl;
-    }
-    
-    anilistAuthBtn.onclick = startAnilistAuth;
-    
-    // Handle OAuth token from URL hash (after redirect back)
-    function checkUrlForAnilistToken() {
-      const hash = window.location.hash;
-      if (hash && hash.includes('access_token=')) {
-        const match = hash.match(/access_token=([^&]+)/);
-        if (match && match[1]) {
-          const token = match[1];
-          localStorage.setItem('animestream_anilist_token', token);
-          anilistToken = token;
-          // Clear the hash from URL
-          history.replaceState(null, '', window.location.pathname + window.location.search);
-          showToast('AniList connected! Syncing tokens...');
-          checkAnilistConnection();
-        }
-      }
-    }
-    
-    // ===== MYANIMELIST SCROBBLING =====
-    const MAL_CLIENT_ID = 'e1c53f5d91d73133d628b7e2f56df992';
-    const malAuthBtn = $('#malAuthBtn');
-    const malStatusEl = $('#malStatus');
-    let malToken = localStorage.getItem('animestream_mal_token') || '';
-    let malUser = null;
-    let malUserId = null;
-    
-    function renderMalStatus() {
-      if (malUser && malToken) {
-        malStatusEl.innerHTML = '<div class="scrobble-status">' +
-          '<span class="icon">✓</span>' +
-          '<span>Connected as <span class="user">' + malUser + '</span></span>' +
-          '<button class="disconnect" id="malDisconnect">Disconnect</button></div>';
-        
-        $('#malDisconnect').onclick = async () => {
-          if (state.userId) {
-            try { await fetch('/api/user/' + state.userId + '/disconnect', { method: 'POST', body: JSON.stringify({ service: 'mal' }) }); } catch {}
-          }
-          localStorage.removeItem('animestream_mal_token');
-          localStorage.removeItem('animestream_mal_code_verifier');
-          malToken = '';
-          malUser = null;
-          malUserId = null;
-          state.malLists = [];
-          // Remove MAL catalogs from selection
-          state.selectedCatalogs = state.selectedCatalogs.filter(c => !c.startsWith('mal_'));
-          persist();
-          renderMalStatus();
-          updateCatalogDropdownWithUserLists();
-          renderCatalogPills();
-          rerender();
-          showToast('MyAnimeList disconnected');
-        };
-        malAuthBtn.style.display = 'none';
-      } else {
-        malStatusEl.innerHTML = '';
-        malAuthBtn.style.display = '';
-      }
-    }
-    
-    // MAL uses PKCE OAuth2 flow
-    function generateCodeVerifier() {
-      const array = new Uint8Array(32);
-      crypto.getRandomValues(array);
-      return btoa(String.fromCharCode.apply(null, array)).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
-    }
-    
-    async function generateCodeChallenge(verifier) {
-      // MAL uses plain code challenge (code_challenge = code_verifier)
-      return verifier;
-    }
-    
-    function startMalAuth() {
-      const codeVerifier = generateCodeVerifier();
-      localStorage.setItem('animestream_mal_code_verifier', codeVerifier);
-      
-      const authUrl = 'https://myanimelist.net/v1/oauth2/authorize?' +
-        'response_type=code&' +
-        'client_id=' + MAL_CLIENT_ID + '&' +
-        'code_challenge=' + codeVerifier + '&' +
-        'code_challenge_method=plain&' +
-        'redirect_uri=' + encodeURIComponent(window.location.origin + '/mal/callback');
-      
-      window.location.href = authUrl;
-    }
-    
-    malAuthBtn.onclick = startMalAuth;
-    
-    // Check for MAL OAuth code in URL (after redirect)
-    async function checkUrlForMalCode() {
-      const params = new URLSearchParams(window.location.search);
-      const code = params.get('code');
-      const isMalCallback = params.get('mal_callback') === '1';
-      
-      if (code && isMalCallback) {
-        const codeVerifier = localStorage.getItem('animestream_mal_code_verifier');
-        if (!codeVerifier) {
-          showToast('MAL auth failed: missing code verifier', true);
-          // Clean up URL
-          history.replaceState(null, '', '/configure');
-          return;
-        }
-        
-        try {
-          // Exchange code for token via our API endpoint
-          const res = await fetch('/api/mal/token', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ code, codeVerifier, redirectUri: window.location.origin + '/mal/callback' })
-          });
-          const data = await res.json();
-          
-          if (data.access_token) {
-            localStorage.setItem('animestream_mal_token', data.access_token);
-            malToken = data.access_token;
-            localStorage.removeItem('animestream_mal_code_verifier');
-            showToast('MyAnimeList connected successfully!');
-            // Clean up URL
-            history.replaceState(null, '', '/configure');
-            checkMalConnection();
-            return;
-          } else {
-            showToast('MAL auth failed: ' + (data.error || 'unknown error'), true);
-          }
-        } catch (err) {
-          showToast('MAL auth failed: ' + err.message, true);
-        }
-        // Clean up URL on error too
-        history.replaceState(null, '', '/configure');
-      }
-    }
-    
-    async function checkMalConnection() {
-      if (!malToken) {
-        renderMalStatus();
+      if (!viewer) {
+        showToast('AniList did not accept this login' + (anilistSaid ? ' (' + anilistSaid + ')' : ''), true);
         return;
       }
-      
+
+      let res, data;
       try {
-        const res = await fetch('/api/mal/user', {
-          headers: { 'Authorization': 'Bearer ' + malToken }
+        res = await fetch('/api/connect', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: token, key: state.userId || '', viewer: viewer })
         });
-        const data = await res.json();
-        if (data.user && data.user.name) {
-          malUser = data.user.name;
-          malUserId = data.user.id;
-          
-          // Generate user ID if not exists (prefer AniList ID if available)
-          if (!state.userId && malUserId) {
-            state.userId = 'mal_' + malUserId;
-            persist();
-          }
-          
-          // Save tokens to server for scrobbling
-          await saveTokensToServer();
-          
-          // Fetch user's anime lists
-          await fetchMalLists();
-        } else {
-          localStorage.removeItem('animestream_mal_token');
-          malToken = '';
-        }
-      } catch {}
-      renderMalStatus();
-      rerender();
-    }
-    
-    // Fetch MAL user's anime lists
-    async function fetchMalLists() {
-      if (!malToken || !malUser) return;
-      try {
-        const res = await fetch('/api/mal/lists', {
-          headers: { 'Authorization': 'Bearer ' + malToken }
-        });
-        const data = await res.json();
-        if (data.lists && data.lists.length > 0) {
-          const hadLists = state.malLists && state.malLists.length > 0;
-          state.malLists = data.lists;
-          persist();
-          updateCatalogDropdownWithUserLists();
-          // Highlight if new lists appeared
-          if (!hadLists) highlightCatalogPicker();
-        }
+        data = await res.json();
       } catch (err) {
-        console.error('Failed to fetch MAL lists:', err);
+        showToast('Could not reach the addon server', true);
+        return;
       }
+      if (!res.ok) { showToast(data.error || 'Could not connect', true); return; }
+
+      const firstConnection = !state.selectedCatalogs.some(c => c.startsWith('al_'));
+      state.userId = data.key;
+      if (firstConnection) {
+        // The two lists nearly everyone wants, in front of the stock catalogs.
+        state.selectedCatalogs = ['al_Watching', 'al_Planning'].concat(state.selectedCatalogs);
+      }
+      persist();
+      anilistTokenInput.value = '';
+      anilistTokenRow.style.display = 'none';
+      await loadAccount();
+      showToast('Connected as ' + data.user.name);
     }
-    
-    // Initialize - check for OAuth tokens in URL first
-    checkUrlForMalCode();
-    checkUrlForAnilistToken();
-    checkAnilistConnection();
-    checkMalConnection();
+
+    if (!ANILIST_CLIENT_ID) {
+      anilistSetupNote.innerHTML = 'This server has no AniList app id yet (ANILIST_CLIENT_ID), so the login button is off. You can still paste a token.';
+      anilistAuthBtn.disabled = true;
+      anilistAuthBtn.style.opacity = '.5';
+    }
+
+    anilistAuthBtn.onclick = () => {
+      if (!ANILIST_CLIENT_ID) return;
+      // AniList sends the browser back to the redirect URL set on the app,
+      // with the token after the # where only this page can read it.
+      window.location.href = 'https://anilist.co/api/v2/oauth/authorize?client_id=' + ANILIST_CLIENT_ID + '&response_type=token';
+    };
+
+    anilistTokenToggle.onclick = (e) => {
+      e.preventDefault();
+      anilistTokenRow.style.display = anilistTokenRow.style.display === 'none' ? '' : 'none';
+      if (anilistTokenRow.style.display !== 'none') anilistTokenInput.focus();
+    };
+    anilistTokenBtn.onclick = () => {
+      const token = anilistTokenInput.value.trim();
+      if (token) connectWithToken(token);
+    };
+
+    // Token in the URL after the AniList redirect
+    function checkUrlForAnilistToken() {
+      const hash = window.location.hash;
+      if (!hash || hash.indexOf('access_token=') === -1) return false;
+      const token = new URLSearchParams(hash.slice(1)).get('access_token');
+      // Take it out of the address bar straight away.
+      history.replaceState(null, '', window.location.pathname + window.location.search);
+      if (!token) return false;
+      connectWithToken(token);
+      return true;
+    }
+
+    // ===== EPISODE TRACKING SETTINGS =====
+    watchDelayEl.value = String(state.watchDelay);
+    if (watchDelayEl.value === '') watchDelayEl.value = '5';
+    onlyListedEl.checked = state.onlyListed === true;
+    watchDelayEl.onchange = () => { state.watchDelay = parseInt(watchDelayEl.value, 10) || 0; persist(); rerender(); };
+    onlyListedEl.onchange = () => { state.onlyListed = onlyListedEl.checked; persist(); rerender(); };
+    activityRefresh.onclick = (e) => { e.preventDefault(); loadAccount(true); };
+
+    // Old builds kept the AniList token in this browser; the server holds it now.
+    localStorage.removeItem('animestream_anilist_token');
+    localStorage.removeItem('animestream_anilist_expires');
+
+    if (!checkUrlForAnilistToken()) loadAccount();
     
     // ===== DEBRID SETTINGS HANDLERS =====
     if (rpdbApiKeyEl) {
@@ -1627,6 +1589,9 @@ const CONFIGURE_HTML = `<!doctype html>
       if (state.contentOrigins && state.contentOrigins.length > 0) parts.push('co=' + state.contentOrigins.join(','));
       // Minimum runtime (only if non-zero)
       if (state.minRuntime && state.minRuntime > 0) parts.push('minrt=' + state.minRuntime);
+      // Tracking options only matter with an account; 5 minutes is the default
+      if (state.userId && state.watchDelay !== 5) parts.push('wd=' + state.watchDelay);
+      if (state.userId && state.onlyListed) parts.push('ol=1');
       // Use | as separator (Stremio standard) instead of & (URL query string style)
       return parts.join('|');
     }
@@ -3159,219 +3124,6 @@ function handleMovies(catalogData, genreFilter, config) {
 }
 
 /**
- * Handle AniList user list catalog
- * Fetches user's anime list from AniList and matches to local catalog
- * @param {string} listName - The name of the AniList list (e.g., "Watching", "Completed")
- * @param {Object} config - User configuration with anilistToken
- * @param {Array} catalogData - Full catalog data for matching
- * @returns {Array} Matched anime from user's list
- */
-async function handleAniListCatalog(listName, config, catalogData) {
-  if (!config.anilistToken) {
-    console.log('[AniList Catalog] No token configured');
-    return [];
-  }
-  
-  // Validate token format (should be a non-empty string without obvious issues)
-  if (typeof config.anilistToken !== 'string' || config.anilistToken.length < 10) {
-    console.log('[AniList Catalog] Invalid token format');
-    return [];
-  }
-  
-  try {
-    // Get the user's ID first
-    const userQuery = `query { Viewer { id name } }`;
-    console.log('[AniList Catalog] Fetching user info...');
-    const userResp = await fetch('https://graphql.anilist.co', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': 'Bearer ' + config.anilistToken,
-        'Accept': 'application/json'
-      },
-      body: JSON.stringify({ query: userQuery })
-    });
-    
-    if (!userResp.ok) {
-      console.log('[AniList Catalog] HTTP error getting user:', userResp.status, userResp.statusText);
-      return [];
-    }
-    
-    const userData = await userResp.json();
-    
-    // Check for GraphQL errors in response (AniList returns 200 OK with errors array)
-    if (userData?.errors && userData.errors.length > 0) {
-      const errorMessages = userData.errors.map(e => e.message).join(', ');
-      console.log('[AniList Catalog] GraphQL errors:', errorMessages);
-      // Check for common auth errors
-      if (errorMessages.includes('Invalid token') || errorMessages.includes('Unauthorized') || errorMessages.includes('expired')) {
-        console.log('[AniList Catalog] Token appears to be invalid or expired');
-      }
-      return [];
-    }
-    
-    const userId = userData?.data?.Viewer?.id;
-    const userName = userData?.data?.Viewer?.name;
-    if (!userId) {
-      console.log('[AniList Catalog] No user ID in response - possible auth issue');
-      console.log('[AniList Catalog] Response data:', JSON.stringify(userData).substring(0, 200));
-      return [];
-    }
-    
-    console.log('[AniList Catalog] Authenticated as user:', userName, '(ID:', userId, ')');
-    
-    // Map standard list names to AniList status
-    const statusMap = {
-      'Watching': 'CURRENT',
-      'Completed': 'COMPLETED',
-      'Paused': 'PAUSED',
-      'Dropped': 'DROPPED',
-      'Planning': 'PLANNING'
-    };
-    
-    // Check if it's a standard list or custom list
-    const status = statusMap[listName];
-    
-    // Fetch the user's anime list
-    const listQuery = `
-      query ($userId: Int, $status: MediaListStatus) {
-        MediaListCollection(userId: $userId, type: ANIME, status: $status) {
-          lists {
-            name
-            entries {
-              mediaId
-              media {
-                id
-                idMal
-                title { romaji english native }
-              }
-            }
-          }
-        }
-      }
-    `;
-    
-    const variables = { userId };
-    if (status) variables.status = status;
-    
-    const listResp = await fetch('https://graphql.anilist.co', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': 'Bearer ' + config.anilistToken,
-        'Accept': 'application/json'
-      },
-      body: JSON.stringify({ query: listQuery, variables })
-    });
-    
-    if (!listResp.ok) {
-      console.log('[AniList Catalog] HTTP error getting list:', listResp.status, listResp.statusText);
-      return [];
-    }
-    
-    const listData = await listResp.json();
-    
-    // Check for GraphQL errors
-    if (listData?.errors && listData.errors.length > 0) {
-      const errorMessages = listData.errors.map(e => e.message).join(', ');
-      console.log('[AniList Catalog] GraphQL errors getting list:', errorMessages);
-      return [];
-    }
-    
-    const lists = listData?.data?.MediaListCollection?.lists || [];
-    
-    // Collect all entries from matching lists
-    const entries = [];
-    for (const list of lists) {
-      // For standard lists (status query), include all (API already filtered by status)
-      // For custom lists (no status), match by name
-      if (status || list.name === listName) {
-        entries.push(...(list.entries || []));
-      }
-    }
-    
-    console.log('[AniList Catalog] Found ' + entries.length + ' entries in list "' + listName + '"');
-    
-    // Match to catalog by AniList ID or MAL ID (catalog uses anilist_id and mal_id fields)
-    const results = [];
-    const unmatchedEntries = [];
-    const pendingAutoDetect = []; // Entries needing auto-detection (done in batch for efficiency)
-    
-    for (const entry of entries) {
-      const anilistId = entry.media?.id;
-      const malId = entry.media?.idMal;
-      const media = entry.media || {};
-      const title = media.title?.english || media.title?.romaji || 'Unknown';
-      
-      // Try to find in catalog - catalog uses anilist_id and mal_id (with underscores)
-      let match = catalogData.find(a => 
-        a.anilist_id == anilistId || 
-        String(a.anilist_id) === String(anilistId) ||
-        a.id === 'al-' + anilistId ||
-        (malId && (a.mal_id == malId || a.id === 'mal-' + malId))
-      );
-      
-      // If no direct match and we have MAL ID, try season-to-parent mapping (manual first)
-      if (!match && malId) {
-        const parentMalId = MAL_SEASON_TO_PARENT[malId];
-        if (parentMalId) {
-          match = catalogData.find(a => a.mal_id == parentMalId);
-          if (match) {
-            console.log('[AniList Catalog] Mapped season MAL:' + malId + ' (' + title + ') to parent ' + parentMalId + ' (' + match.name + ') [manual]');
-          }
-        }
-      }
-      
-      if (match) {
-        // Avoid duplicates if multiple seasons map to same parent
-        if (!results.some(r => r.id === match.id)) {
-          results.push(match);
-        }
-      } else if (malId) {
-        // Queue for auto-detection (will try AniList relations API)
-        pendingAutoDetect.push({ anilistId, malId, title });
-      } else {
-        unmatchedEntries.push({ anilistId, malId, title });
-      }
-    }
-    
-    // Try auto-detection for unmatched entries with MAL IDs (limit to 10 to avoid API spam)
-    const autoDetectBatch = pendingAutoDetect.slice(0, 10);
-    for (const entry of autoDetectBatch) {
-      try {
-        const parentMalId = await findParentMalId(entry.malId, entry.anilistId);
-        if (parentMalId) {
-          const match = catalogData.find(a => a.mal_id == parentMalId);
-          if (match && !results.some(r => r.id === match.id)) {
-            results.push(match);
-            console.log('[AniList Catalog] Mapped season MAL:' + entry.malId + ' (' + entry.title + ') to parent ' + parentMalId + ' (' + match.name + ') [auto]');
-            continue;
-          }
-        }
-      } catch (e) {
-        // Auto-detect failed, add to unmatched
-      }
-      unmatchedEntries.push(entry);
-    }
-    
-    // Add remaining unprocessed entries to unmatched
-    unmatchedEntries.push(...pendingAutoDetect.slice(10));
-    
-    console.log('[AniList Catalog] Matched ' + results.length + '/' + entries.length + ' anime to catalog');
-    if (unmatchedEntries.length > 0 && unmatchedEntries.length <= 10) {
-      console.log('[AniList Catalog] Unmatched:', unmatchedEntries.map(u => `${u.title} (AL:${u.anilistId}, MAL:${u.malId})`).join(', '));
-    } else if (unmatchedEntries.length > 10) {
-      console.log('[AniList Catalog] ' + unmatchedEntries.length + ' unmatched anime (not in catalog)');
-    }
-    return results;
-    
-  } catch (err) {
-    console.error('[AniList Catalog] Error:', err.message);
-    return [];
-  }
-}
-
-/**
  * Handle MAL user list catalog
  * Fetches user's anime list from MyAnimeList and matches to local catalog
  * @param {string} listName - The name of the MAL list (e.g., "Watching", "Completed")
@@ -3591,7 +3343,19 @@ function generateSeasonOptions(filterOptions, currentSeason, showCounts, catalog
 
 // ===== MANIFEST =====
 
-function getManifest(filterOptions, showCounts = true, catalogData = null, selectedCatalogs = ['top', 'season', 'airing', 'movies'], config = {}) {
+let logoBytes = null;
+function logoResponse() {
+  logoBytes ??= Uint8Array.from(atob(LOGO_PNG_BASE64), c => c.charCodeAt(0));
+  return new Response(logoBytes, {
+    headers: {
+      'Content-Type': 'image/png',
+      'Cache-Control': 'public, max-age=86400',
+      'Access-Control-Allow-Origin': '*'
+    }
+  });
+}
+
+function getManifest(filterOptions, showCounts = true, catalogData = null, selectedCatalogs = ['top', 'season', 'airing', 'movies'], config = {}, origin = '') {
   // Safely filter genre options - handle non-string items gracefully
   let genreOptions = [];
   if (showCounts && filterOptions.genres?.withCounts) {
@@ -3697,33 +3461,33 @@ function getManifest(filterOptions, showCounts = true, catalogData = null, selec
     }
   ];
   
-  // Filter to only include selected catalogs
-  let visibleCatalogs = allCatalogs.filter(c => selectedCatalogs.includes(c.key));
-  if (visibleCatalogs.length === 0) {
-    visibleCatalogs = [allCatalogs[0]]; // Fallback to Top Rated
-  }
-  
-  // Add user list catalogs (al_* for AniList, mal_* for MAL)
+  // Catalogs in the order they were picked on the configure page, so an
+  // AniList list can be the first row on the home screen.
+  let visibleCatalogs = [];
   for (const catalogKey of selectedCatalogs) {
-    if (catalogKey.startsWith('al_')) {
-      const listName = catalogKey.slice(3).replace(/_/g, ' ');
+    const builtin = allCatalogs.find(c => c.key === catalogKey);
+    if (builtin) {
+      if (!visibleCatalogs.includes(builtin)) visibleCatalogs.push(builtin);
+    } else if (catalogKey.startsWith('al_')) {
       visibleCatalogs.push({
         id: 'anime-anilist-' + catalogKey.slice(3),
         type: 'anime',
-        name: 'AniList: ' + listName,
+        name: 'AniList: ' + catalogKey.slice(3).replace(/_/g, ' '),
         key: catalogKey,
         extra: [{ name: 'skip', isRequired: false }]
       });
     } else if (catalogKey.startsWith('mal_')) {
-      const listName = catalogKey.slice(4).replace(/_/g, ' ');
       visibleCatalogs.push({
         id: 'anime-mal-' + catalogKey.slice(4),
         type: 'anime',
-        name: 'MAL: ' + listName,
+        name: 'MAL: ' + catalogKey.slice(4).replace(/_/g, ' '),
         key: catalogKey,
         extra: [{ name: 'skip', isRequired: false }]
       });
     }
+  }
+  if (visibleCatalogs.length === 0) {
+    visibleCatalogs = [allCatalogs[0]]; // Fallback to Top Rated
   }
   
   // Remove the 'key' property before returning (it's internal)
@@ -3752,10 +3516,11 @@ function getManifest(filterOptions, showCounts = true, catalogData = null, selec
   );
 
   return {
-    id: 'community.animestream',
-    version: '1.6.0',
-    name: 'AnimeStream',
-    description: 'All your favorite Anime series and movies with filtering by genre, seasonal releases, currently airing and ratings.',
+    // Own id: this addon can sit next to the public AnimeStream addon.
+    id: 'community.readingsteiner.anilist',
+    version: '2.1.1',
+    name: 'AniList Reading Steiner',
+    description: 'Anime catalogs plus your AniList lists, with episode progress written back to AniList as you watch.',
     // CRITICAL: Use explicit resource objects with types and idPrefixes
     // for Stremio to properly route requests
     resources: [
@@ -3763,24 +3528,24 @@ function getManifest(filterOptions, showCounts = true, catalogData = null, selec
       {
         name: 'meta',
         types: ['series', 'movie', 'anime'],
-        idPrefixes: ['tt', 'kitsu', 'mal']
-      }
+        idPrefixes: ['tt', 'kitsu', 'mal', 'anilist']
+      },
+      // Tracking hook: only offered to installs with an AniList account, so
+      // an install without one is never asked for subtitles at all.
+      ...(config.userId ? [{
+        name: 'subtitles',
+        types: ['series', 'movie', 'anime'],
+        idPrefixes: ['tt', 'kitsu', 'mal', 'anilist']
+      }] : [])
     ],
     types: ['anime', 'series', 'movie'],
-    idPrefixes: ['tt', 'kitsu', 'mal'],
+    idPrefixes: ['tt', 'kitsu', 'mal', 'anilist'],
     catalogs,
     behaviorHints: {
       configurable: true,
       configurationRequired: false
     },
-    // Contact email for support
-    contactEmail: 'animestream-addon@proton.me',
-    logo: 'https://raw.githubusercontent.com/Zen0-99/animestream-addon/master/public/logo.png',
-    background: 'https://raw.githubusercontent.com/Zen0-99/animestream-addon/master/public/logo.png',
-    stremioAddonsConfig: {
-      issuer: 'https://stremio-addons.net',
-      signature: 'eyJhbGciOiJkaXIiLCJlbmMiOiJBMTI4Q0JDLUhTMjU2In0..i9a29ppmiWk7ftZEtiYlHA.Ap8MrBWPmOgs1DNA_uqUsIGWQ3Ag2b3WFVLKE5pq0jiCtNVbW0Xd_u7ot84l_iLZ0jz9eoMugUJOc7036mArojkYNPxLDCuKXoH-2uQoQ54XD__pgFh-KVxC240T9y6B.1Vk_SHRoLAUJobX8botduw'
-    }
+    logo: `${origin}/logo.png?v=${LOGO_VERSION}`
   };
 }
 
@@ -3810,7 +3575,9 @@ function parseConfig(configStr) {
     rpdbApiKey: '',
     torrentPrefs: [], // e.g. ['q_1080', 'q_720', 'a_sub', 'n_3']
     contentOrigins: [], // e.g. ['JP', 'KR'] - empty = all origins
-    minRuntime: 0 // minimum episode runtime in minutes (0 = no filter)
+    minRuntime: 0, // minimum episode runtime in minutes (0 = no filter)
+    watchDelayMinutes: 5, // wait this long after playback starts before updating AniList
+    onlyListed: false // only update shows that are already on the AniList list
   };
   
   // Early return for empty/null/undefined
@@ -3917,12 +3684,11 @@ function parseConfig(configStr) {
     }
     // Debrid settings
     if (key === 'dp' && value) {
-      // Debrid provider (e.g., dp=realdebrid, dp=alldebrid)
-      const validProviders = Object.keys(DEBRID_PROVIDERS);
-      const lowerValue = value.toLowerCase();
-      if (validProviders.includes(lowerValue)) {
-        config.debridProvider = lowerValue;
-      }
+      // Debrid provider (e.g., dp=realdebrid). Streaming is gone from this
+      // worker, so the value is only carried along; it used to be checked
+      // against a DEBRID_PROVIDERS table that was deleted with streaming,
+      // which threw and reset the whole config to defaults.
+      config.debridProvider = value.toLowerCase();
     }
     if (key === 'dk' && value) {
       // Debrid API key (CASE SENSITIVE - AllDebrid keys are case-sensitive!)
@@ -3957,6 +3723,15 @@ function parseConfig(configStr) {
     if (key === 'minrt' && value) {
       const rt = parseInt(value, 10);
       if (!isNaN(rt) && rt >= 0) config.minRuntime = rt;
+    }
+    // Tracking: minutes to wait after playback starts (wd=0 updates at once)
+    if (key === 'wd' && value !== '') {
+      const wd = parseInt(value, 10);
+      if (!isNaN(wd) && wd >= 0 && wd <= 120) config.watchDelayMinutes = wd;
+    }
+    // Tracking: ol=1 leaves shows that are not on the list untouched
+    if (key === 'ol' && (value === '1' || value.toLowerCase() === 'true')) {
+      config.onlyListed = true;
     }
     // SubDL API key (already extracted above, but keep for legacy support)
     if (key === 'sk' && value && !config.subdlApiKey) {
@@ -4246,12 +4021,12 @@ async function findAllAnimeShow(title, malId = null, aniListId = null) {
 
 // Handle meta requests - provide episode data from AllAnime
 // Also enriches metadata from AllAnime when Cinemeta data is poor
-async function handleMeta(type, id, getCatalog) {
+async function handleMeta(type, id, getCatalog, getListRecord = null) {
   // Decode URL-encoded ID
   const decodedId = decodeURIComponent(id);
   // Strip a trailing :{n} suffix (season hint) without mangling namespaced
   // ids — 'kitsu:7442' is itself the id, not 'kitsu' + suffix.
-  const baseId = decodedId.startsWith('kitsu:')
+  const baseId = /^(kitsu|anilist|mal):/.test(decodedId)
     ? decodedId.split(':').slice(0, 2).join(':')
     : decodedId.split(':')[0];
 
@@ -4261,6 +4036,24 @@ async function handleMeta(type, id, getCatalog) {
   if (NON_ANIME_BLACKLIST.has(baseId)) {
     console.log(`Blocked non-anime meta request: ${baseId}`);
     return { meta: null };
+  }
+
+  // A Kitsu, MyAnimeList or AniList id is anime by definition. These are the
+  // rows with no IMDb page (OVAs, specials, films, new shows). Build the page
+  // from Kitsu (right type for films, real episode titles, ids in the
+  // kitsu:ID:EP form stream addons expect) or from the user's stored lists;
+  // only when neither knows the id does the stock catalog get a try.
+  const isFallbackId = !!parseMetaId(baseId);
+  if (isFallbackId) {
+    const cacheKey = `fbm:${baseId}`;
+    const cachedMeta = await edgeCacheGet(cacheKey);
+    if (cachedMeta) return { meta: cachedMeta };
+    const record = getListRecord ? await getListRecord() : null;
+    const built = await buildFallbackMeta(baseId, { record });
+    if (built) {
+      edgeCachePut(cacheKey, built, 21600);
+      return { meta: built };
+    }
   }
 
   // Fast path: sharded per-namespace KV bucket (~500KB read, no catalog parse).
@@ -4278,6 +4071,9 @@ async function handleMeta(type, id, getCatalog) {
   // browses (mostly non-anime), and enriching those generated ~100 KV
   // writes/min on the long tail.
   if (!anime) {
+    // "Nothing known yet" for one of our own ids must not be cached: the
+    // lists that describe it may arrive with the next sync.
+    if (isFallbackId) return { meta: null, transient: true };
     console.log(`No anime found for meta: ${baseId}`);
     return { meta: null };
   }
@@ -4453,6 +4249,9 @@ export default {
     let catalogDataPromise = null;
     const getCatalog = () => (catalogDataPromise ??= fetchCatalogData());
 
+    // The addon's own icon (manifest logo, settings page).
+    if (path === '/logo.png') return logoResponse();
+
     // Get client IP for rate limiting
     const clientIP = request.headers.get('CF-Connecting-IP') || 
                      request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() || 
@@ -4482,7 +4281,8 @@ export default {
     // Configure page
     const configureMatch = path.match(/^(?:\/([^\/]+))?\/configure\/?$/);
     if (configureMatch) {
-      return new Response(CONFIGURE_HTML, {
+      const clientId = String(env.ANILIST_CLIENT_ID || '').replace(/[^0-9]/g, '');
+      return new Response(CONFIGURE_HTML.replace('__ANILIST_CLIENT_ID__', clientId).replaceAll('__LOGO_VERSION__', LOGO_VERSION), {
         headers: { 'Content-Type': 'text/html; charset=utf-8', ...CORS_HEADERS }
       });
     }
@@ -4538,7 +4338,7 @@ export default {
         }, { status: 503 });
       }
       // Manifest cached for 24 hours - rarely changes
-      return jsonResponse(getManifest(data.filterOptions, config.showCounts, data.catalog, config.selectedCatalogs, config), {
+      return jsonResponse(getManifest(data.filterOptions, config.showCounts, data.catalog, config.selectedCatalogs, config, url.origin), {
         maxAge: MANIFEST_CACHE_TTL,
         staleWhileRevalidate: 3600
       });
@@ -4559,6 +4359,28 @@ export default {
             extra[key] = decodeURIComponent(value);
           }
         }
+      }
+
+      if (id.startsWith('anime-anilist-')) {
+        // AniList lists are answered from the stored copy of the user's
+        // collection (lib/lists.js). They are personal and change when an
+        // episode is tracked, so the response must never be cached by the
+        // client: upstream sent these with a 6 hour max-age, which froze
+        // a list for 6 hours every time AniList failed to answer once.
+        const listName = safeDecode(id.slice(14));
+        const record = await readLists(env, config.userId);
+        const state = record ? 'ready' : 'waiting-for-sync';
+        // Tell the sync job these lists are in use, so it keeps them fresh.
+        if (config.userId) ctx.waitUntil(noteListsRequested(env, config.userId).catch(() => {}));
+        const allMetas = metasForCatalog(record, listName);
+        const listSkip = parseInt(extra.skip) || 0;
+        let listMetas = allMetas.slice(listSkip, listSkip + PAGE_SIZE);
+        if (config.rpdbApiKey) {
+          listMetas = listMetas.map(meta => applyRpdbPoster(meta, config.rpdbApiKey));
+        }
+        return new Response(JSON.stringify({ metas: listMetas }), {
+          headers: { ...JSON_HEADERS, 'Cache-Control': 'no-store', 'X-List-State': state }
+        });
       }
 
       // Catalog data is needed by every remaining branch below
@@ -4620,17 +4442,7 @@ export default {
           break;
         default:
           // Handle user list catalogs (AniList and MAL)
-          if (id.startsWith('anime-anilist-')) {
-            const listName = id.slice(14); // Remove 'anime-anilist-' prefix
-            // Fetch tokens from KV if userId is set
-            if (config.userId && env.USER_TOKENS) {
-              const tokens = await getUserTokens(config.userId, env);
-              if (tokens?.anilistToken) {
-                config.anilistToken = tokens.anilistToken;
-              }
-            }
-            catalogResult = await handleAniListCatalog(listName, config, catalog);
-          } else if (id.startsWith('anime-mal-')) {
+          if (id.startsWith('anime-mal-')) {
             const listName = id.slice(10); // Remove 'anime-mal-' prefix
             // Fetch tokens from KV if userId is set
             if (config.userId && env.USER_TOKENS) {
@@ -4667,17 +4479,40 @@ export default {
     }
     
     
+    // ===== EPISODE TRACKING =====
+    // Stremio and Nuvio ask every addon that lists the "subtitles" resource
+    // for subtitles when a video starts playing. This addon has no subtitles
+    // to offer; the request itself is the "started watching" signal.
+    // /{config}/subtitles/:type/:id.json or .../:id/videoHash=...&videoSize=....json
+    const subtitlesMatch = path.match(/^(?:\/([^\/]+))?\/subtitles\/([^\/]+)\/([^\/]+)(?:\/.*)?\.json$/);
+    if (subtitlesMatch) {
+      const [, configStr, type, rawId] = subtitlesMatch;
+      const config = parseConfig(configStr);
+      if (config.userId && env.USER_TOKENS) {
+        const settings = { delayMinutes: config.watchDelayMinutes, onlyListed: config.onlyListed };
+        const work = recordPlay(env, config.userId, safeDecode(rawId), type, settings, trackerDeps())
+          .catch(err => console.error('[Track] recordPlay failed:', err.message));
+        // waitUntil keeps the write alive after the response has gone out.
+        ctx.waitUntil(work);
+      }
+      return new Response(JSON.stringify({ subtitles: [] }), {
+        headers: { ...JSON_HEADERS, 'Cache-Control': 'no-store' }
+      });
+    }
+
     // Meta route: /meta/:type/:id.json or /{config}/meta/:type/:id.json
     const metaMatch = path.match(/^(?:\/([^\/]+))?\/meta\/([^\/]+)\/(.+)\.json$/);
     if (metaMatch) {
       const [, configStr, type, id] = metaMatch;
       try {
-        const result = await handleMeta(type, id, getCatalog);
+        const metaConfig = parseConfig(configStr);
+        const result = await handleMeta(type, id, getCatalog, () => readLists(env, metaConfig.userId));
+        if (result.transient) return jsonResponse({ meta: null }, { status: 404 });
         // Meta cached for 1 hour - episode lists don't change often
         return jsonResponse(result, { maxAge: META_HTTP_CACHE, staleWhileRevalidate: 600 });
       } catch (error) {
         console.error('Meta handler error:', error.message);
-        return jsonResponse({ meta: null }, { maxAge: 60 });
+        return jsonResponse({ meta: null }, { status: 503 });
       }
     }
     
@@ -4691,7 +4526,7 @@ export default {
       const oauthHtml = `<!DOCTYPE html>
 <html>
 <head>
-  <title>AniList Connected - AnimeStream</title>
+  <title>AniList connected · Reading Steiner</title>
   <style>
     body { font-family: system-ui; background: #0A0F1C; color: #EEF1F7; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; }
     .card { background: #161737; border-radius: 16px; padding: 32px; text-align: center; max-width: 400px; }
@@ -4747,84 +4582,123 @@ export default {
     }
     
     
-    // Get AniList user info - GET /api/anilist/user
-    if (path === '/api/anilist/user') {
-      const authHeader = request.headers.get('Authorization');
-      const token = authHeader?.replace('Bearer ', '');
-      
-      if (!token) {
-        return jsonResponse({ error: 'No token provided' }, { status: 401 });
+    // Connect an AniList account - POST /api/connect  { token, key?, viewer }
+    // Stores the token under a random install key and returns the key; the
+    // key is what goes into the addon URL. The worker cannot ask AniList who
+    // the token belongs to (AniList blocks Cloudflare), so the browser asks
+    // and sends the answer along; the sync job checks it for real on its
+    // next pass and removes the account if the token or the user is wrong.
+    if (path === '/api/connect' && request.method === 'POST') {
+      if (!env.USER_TOKENS || !env.DB) {
+        return jsonResponse({ error: 'Storage is not set up on this server.' }, { status: 500 });
       }
-      
-      const user = await getAnilistCurrentUser(token);
-      if (!user) {
-        return jsonResponse({ error: 'Invalid or expired token' }, { status: 401 });
+      let body;
+      try { body = await request.json(); } catch { return jsonResponse({ error: 'Bad request' }, { status: 400 }); }
+      const token = String(body?.token || '').trim();
+      if (token.length < 20) {
+        return jsonResponse({ error: 'That does not look like an AniList token.' }, { status: 400 });
       }
-      
-      return jsonResponse({ user });
+      const viewer = body?.viewer;
+      if (!viewer || !Number.isInteger(viewer.id) || typeof viewer.name !== 'string') {
+        return jsonResponse({ error: 'AniList did not confirm this login. Try logging in again.' }, { status: 400 });
+      }
+      if (!anilistUserAllowed(env, viewer.id)) {
+        return jsonResponse({ error: 'This addon instance is private.' }, { status: 403 });
+      }
+
+      // Logging in again with the same account keeps the key, so the addon
+      // does not have to be reinstalled.
+      let key = typeof body?.key === 'string' && /^k_[0-9a-f]{32}$/.test(body.key) ? body.key : '';
+      if (key) {
+        const existing = await getUserTokens(key, env);
+        if (!existing || existing.anilistUserId !== viewer.id) key = '';
+      }
+      if (!key) key = newInstallKey();
+
+      const saved = await saveUserTokens(key, {
+        anilistToken: token,
+        anilistUserId: viewer.id,
+        anilistUser: viewer.name.slice(0, 60),
+        verified: false,
+        loginExpired: false,
+        connectedAt: Date.now()
+      }, env);
+      if (!saved) return jsonResponse({ error: 'Could not store the login.' }, { status: 500 });
+      await addAccount(env, key);
+      return jsonResponse({ key, user: { id: viewer.id, name: viewer.name } });
     }
-    
-    // Get AniList user's anime lists - GET /api/anilist/lists
-    if (path === '/api/anilist/lists') {
-      const authHeader = request.headers.get('Authorization');
-      const token = authHeader?.replace('Bearer ', '');
-      
-      if (!token) {
-        return jsonResponse({ error: 'No token provided' }, { status: 401 });
+
+    // Account state for the configure page - GET /api/account?uid=k_...
+    if (path === '/api/account') {
+      const key = url.searchParams.get('uid') || '';
+      const user = key ? await getUserTokens(key, env) : null;
+      if (!user?.anilistUserId) return jsonResponse({ connected: false });
+
+      if (url.searchParams.get('refresh') === '1') await wantRefresh(env, key);
+      const [record, account, history, queue, lastSeen] = await Promise.all([
+        readLists(env, key),
+        getAccount(env, key),
+        readHistory(env, key),
+        readQueue(env, key),
+        agentLastSeen(env)
+      ]);
+      return jsonResponse({
+        connected: true,
+        user: { id: user.anilistUserId, name: user.anilistUser },
+        verified: !!user.verified,
+        loginExpired: !!user.loginExpired,
+        lists: describeLists(record),
+        listsFetchedAt: account?.lists_at || null,
+        history,
+        pending: queue.map(q => ({ videoId: q.videoId, at: q.at, dueAt: q.dueAt, tries: q.tries, lastError: q.lastError })),
+        syncLastSeen: lastSeen,
+        map: mapInfo()
+      });
+    }
+
+    // Disconnect - POST /api/disconnect  { key }
+    if (path === '/api/disconnect' && request.method === 'POST') {
+      let body;
+      try { body = await request.json(); } catch { return jsonResponse({ error: 'Bad request' }, { status: 400 }); }
+      const key = String(body?.key || '');
+      if (/^k_[0-9a-f]{32}$/.test(key)) {
+        await deleteUserTokens(key, env);
+        await deleteLists(env, key);
+        await removeAccount(env, key);
       }
-      
-      try {
-        // First get the user
-        const user = await getAnilistCurrentUser(token);
-        if (!user) {
-          return jsonResponse({ error: 'Invalid or expired token' }, { status: 401 });
-        }
-        
-        // Query for user's anime lists
-        const listsQuery = `
-          query ($userName: String) {
-            MediaListCollection(userName: $userName, type: ANIME) {
-              lists {
-                name
-                entries {
-                  mediaId
-                }
-              }
-            }
-          }
-        `;
-        
-        const response = await fetch(ANILIST_API_BASE, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Accept': 'application/json',
-            'Authorization': 'Bearer ' + token
-          },
-          body: JSON.stringify({
-            query: listsQuery,
-            variables: { userName: user.name }
-          })
+      return jsonResponse({ success: true });
+    }
+
+    // Explain how a video id maps to AniList - GET /api/resolve?id=tt13706018:1:14&type=series
+    // The first place to look when something was not tracked.
+    if (path === '/api/resolve') {
+      const videoId = url.searchParams.get('id') || '';
+      const type = url.searchParams.get('type') || 'series';
+      const candidate = await resolveVideo(videoId, type, trackerDeps());
+      return jsonResponse({ videoId, candidate });
+    }
+
+    // ===== SYNC JOB ENDPOINTS (shared secret) =====
+    if (path === '/api/sync/work' || path === '/api/sync/report') {
+      const auth = checkSyncAuth(request, env);
+      if (auth === 'unconfigured') return jsonResponse({ error: 'SYNC_SECRET is not set on this server.' }, { status: 503 });
+      if (auth !== 'ok') return jsonResponse({ error: 'Not allowed' }, { status: 401 });
+
+      if (path === '/api/sync/work' && request.method === 'GET') {
+        return jsonResponse(await buildWork(env, key => getUserTokens(key, env)));
+      }
+      if (path === '/api/sync/report' && request.method === 'POST') {
+        let report;
+        try { report = await request.json(); } catch { return jsonResponse({ error: 'Bad request' }, { status: 400 }); }
+        const applied = await applyReport(env, report, {
+          getUser: key => getUserTokens(key, env),
+          saveUser: (key, user) => saveUserTokens(key, user, env),
+          deleteUser: key => deleteUserTokens(key, env),
+          allowed: viewerId => anilistUserAllowed(env, viewerId)
         });
-        
-        const data = await response.json();
-        
-        if (data.errors) {
-          console.error('[AniList Lists] API error:', data.errors);
-          return jsonResponse({ lists: [] });
-        }
-        
-        const lists = data.data?.MediaListCollection?.lists || [];
-        const formattedLists = lists.map(list => ({
-          name: list.name,
-          count: list.entries?.length || 0
-        })).filter(list => list.count > 0);
-        
-        return jsonResponse({ lists: formattedLists });
-      } catch (error) {
-        console.error('[AniList Lists] Error:', error.message);
-        return jsonResponse({ error: 'Failed to fetch lists', message: error.message }, { status: 500 });
+        return jsonResponse({ ok: true, ...applied });
       }
+      return jsonResponse({ error: 'Not found' }, { status: 404 });
     }
     
     // MAL OAuth callback page - GET /mal/callback
@@ -4961,65 +4835,6 @@ export default {
       return jsonResponse({ imdbId, season, mappings });
     }
     
-    
-    // ===== USER TOKEN STORAGE API (for scrobbling) =====
-    
-    // Save user tokens - POST /api/user/:userId/tokens
-    const saveTokensMatch = path.match(/^\/api\/user\/([^\/]+)\/tokens$/);
-    if (saveTokensMatch && request.method === 'POST') {
-      const userId = saveTokensMatch[1];
-      
-      // Validate user ID format (al_123 or mal_123)
-      if (!/^(al|mal)_\d+$/.test(userId)) {
-        return jsonResponse({ error: 'Invalid user ID format' }, { status: 400 });
-      }
-      
-      try {
-        const tokens = await request.json();
-        const saved = await saveUserTokens(userId, tokens, env);
-        
-        if (saved) {
-          return jsonResponse({ success: true, userId });
-        } else {
-          return jsonResponse({ error: 'Failed to save tokens (KV not configured)' }, { status: 500 });
-        }
-      } catch (error) {
-        return jsonResponse({ error: 'Failed to save tokens', message: error.message }, { status: 500 });
-      }
-    }
-    
-    // Disconnect service - POST /api/user/:userId/disconnect
-    const disconnectMatch = path.match(/^\/api\/user\/([^\/]+)\/disconnect$/);
-    if (disconnectMatch && request.method === 'POST') {
-      const userId = disconnectMatch[1];
-      
-      try {
-        const body = await request.json();
-        const service = body.service; // 'anilist' or 'mal'
-        
-        // Get existing tokens
-        const tokens = await getUserTokens(userId, env);
-        if (!tokens) {
-          return jsonResponse({ success: true }); // Nothing to disconnect
-        }
-        
-        // Remove the specified service tokens
-        if (service === 'anilist') {
-          delete tokens.anilistToken;
-          delete tokens.anilistUserId;
-          delete tokens.anilistUser;
-        } else if (service === 'mal') {
-          delete tokens.malToken;
-          delete tokens.malUser;
-        }
-        
-        // Save updated tokens
-        await saveUserTokens(userId, tokens, env);
-        return jsonResponse({ success: true });
-      } catch (error) {
-        return jsonResponse({ error: 'Failed to disconnect', message: error.message }, { status: 500 });
-      }
-    }
     
     // Debug catalog endpoint
     if (path === '/debug/catalog-info') {

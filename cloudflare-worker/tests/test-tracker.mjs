@@ -1,0 +1,405 @@
+#!/usr/bin/env node
+/**
+ * Offline test of the whole tracking and list pipeline:
+ *
+ *   play arrives at the worker -> queue -> sync job -> AniList -> report -> stored lists
+ *
+ * Storage is faked in memory (real SQL through Node's SQLite), AniList and
+ * Cinemeta are faked, and the id map is the real one. The worker and the
+ * sync job are wired together exactly as in production, through the two
+ * /api/sync endpoints. Needs no login and no network.
+ *
+ * Usage: node cloudflare-worker/tests/test-tracker.mjs
+ */
+
+import assert from 'node:assert/strict';
+import { FakeKV, FakeD1 } from './fakes.mjs';
+import { recordPlay, readQueue } from '../lib/tracker.js';
+import { addAccount, readHistory, getAccount, database } from '../lib/db.js';
+import { buildWork, applyReport } from '../lib/sync.js';
+import { runSync } from '../lib/agent.js';
+import { readLists, metasForCatalog } from '../lib/lists.js';
+
+const tv = (id, episodes, title, sequel, extra = {}) => ({
+  id, idMal: null, format: 'TV', episodes, status: episodes ? 'FINISHED' : 'RELEASING',
+  title: { english: title, romaji: title }, nextAiringEpisode: null,
+  relations: { edges: sequel ? [{ relationType: 'SEQUEL', node: { id: sequel, type: 'ANIME', format: 'TV' } }] : [] },
+  ...extra,
+});
+
+// A slice of AniList, with the real ids the map points at.
+const MEDIA = new Map([
+  [140960, tv(140960, 12, 'SPY x FAMILY', 142838)],
+  [142838, tv(142838, 13, 'SPY x FAMILY Cour 2', 158927)],
+  [21, tv(21, null, 'ONE PIECE', null, { nextAiringEpisode: { episode: 1180 } })],
+  [110277, tv(110277, 16, 'Attack on Titan Final Season', 131681)],
+  [131681, tv(131681, 12, 'Attack on Titan Final Season Part 2', 146984)],
+  [146984, tv(146984, 1, 'THE FINAL CHAPTERS Special 1', 162314, { format: 'SPECIAL' })],
+  [162314, tv(162314, 1, 'THE FINAL CHAPTERS Special 2', null, { format: 'SPECIAL' })],
+  [154587, tv(154587, 28, "Frieren: Beyond Journey's End", 182255)],
+  [431, { ...tv(431, 1, "Howl's Moving Castle", null), format: 'MOVIE' }],
+]);
+
+// One fake AniList account per token: token "token-<n>" is user n.
+const anilist = {
+  entries: new Map(),   // `${userId}:${mediaId}` -> list entry
+  rateLimited: 0,       // answer this many upcoming requests with 429
+  badTokens: new Set(),
+  saves: [],
+  listFetches: 0,
+};
+const entryOf = (user, mediaId) => anilist.entries.get(`${user}:${mediaId}`);
+
+const json = (status, body, headers = {}) => new Response(JSON.stringify(body), { status, headers });
+
+function fakeAniList(init) {
+  if (anilist.rateLimited > 0) {
+    anilist.rateLimited--;
+    return json(429, { errors: [{ message: 'Too Many Requests.' }] }, { 'Retry-After': '60' });
+  }
+  const token = (init.headers.Authorization || '').replace('Bearer ', '');
+  const user = parseInt(token.replace('token-', ''), 10);
+  if (!user || anilist.badTokens.has(token)) return json(401, { errors: [{ message: 'Invalid token' }] });
+
+  const { query, variables } = JSON.parse(init.body);
+  if (query.includes('Viewer')) return json(200, { data: { Viewer: { id: user, name: 'user' + user } } });
+
+  if (query.includes('MediaListCollection')) {
+    anilist.listFetches++;
+    const byStatus = new Map();
+    for (const [key, entry] of anilist.entries) {
+      const [owner, mediaId] = key.split(':').map(Number);
+      if (owner !== user) continue;
+      const media = MEDIA.get(mediaId);
+      if (!byStatus.has(entry.status)) byStatus.set(entry.status, []);
+      byStatus.get(entry.status).push({
+        status: entry.status, progress: entry.progress, updatedAt: entry.updatedAt, createdAt: 1,
+        media: { id: media.id, idMal: null, format: media.format, episodes: media.episodes, status: media.status,
+          averageScore: 80, genres: ['Action'], description: 'A show.', title: media.title,
+          coverImage: { extraLarge: 'https://img.example/' + media.id + '.jpg' }, bannerImage: null,
+          startDate: { year: 2022 }, nextAiringEpisode: media.nextAiringEpisode },
+      });
+    }
+    const names = { CURRENT: 'Watching', COMPLETED: 'Completed', PLANNING: 'Planning' };
+    const lists = [...byStatus].map(([status, entries]) => ({ name: names[status] || status, status, isCustomList: false, entries }));
+    return json(200, { data: { MediaListCollection: { lists } } });
+  }
+
+  if (query.includes('SaveMediaListEntry')) {
+    const key = `${user}:${variables.mediaId}`;
+    const previous = anilist.entries.get(key) || { repeat: 0, startedAt: null };
+    const entry = { ...previous, status: variables.status, progress: variables.progress, updatedAt: Math.floor(Date.now() / 1000) };
+    if (variables.startedAt) entry.startedAt = variables.startedAt;
+    if (variables.completedAt) entry.completedAt = variables.completedAt;
+    if (variables.repeat != null) entry.repeat = variables.repeat;
+    anilist.entries.set(key, entry);
+    anilist.saves.push({ user, ...variables });
+    return json(200, { data: { SaveMediaListEntry: { id: 1, status: entry.status, progress: entry.progress, updatedAt: entry.updatedAt } } });
+  }
+
+  const media = MEDIA.get(variables.id);
+  if (!media) return json(404, { errors: [{ message: 'Not Found.' }], data: { Media: null } });
+  return json(200, { data: { Media: { ...media, mediaListEntry: entryOf(user, media.id) || null } } });
+}
+
+// One Piece season lengths as Cinemeta lists them (first 21 seasons).
+const ONE_PIECE = [8, 22, 17, 13, 9, 22, 39, 13, 52, 31, 99, 56, 100, 35, 62, 49, 118, 33, 98, 14, 194];
+const seasonCounts = async () => Object.fromEntries(ONE_PIECE.map((n, i) => [i + 1, n]));
+
+globalThis.fetch = async (url, init) => {
+  if (String(url).includes('graphql.anilist.co')) return fakeAniList(init);
+  throw new Error('unexpected network call in an offline test: ' + url);
+};
+
+// ----- the worker, reduced to what the sync job talks to -----
+const env = { USER_TOKENS: new FakeKV(), DB: new FakeD1() };
+const users = {
+  getUser: key => env.USER_TOKENS.get(key, 'json'),
+  saveUser: async (key, user) => { await env.USER_TOKENS.put(key, JSON.stringify(user)); return true; },
+  deleteUser: key => env.USER_TOKENS.delete(key),
+  allowed: () => true,
+};
+
+// The sync job's view of the worker: its two endpoints, called in-process.
+let beforeReport = null;
+async function workerEndpoint(url, init = {}) {
+  if (url.endsWith('/api/sync/work')) return json(200, await buildWork(env, users.getUser));
+  if (url.endsWith('/api/sync/report')) {
+    if (beforeReport) { const hook = beforeReport; beforeReport = null; await hook(); }
+    return json(200, await applyReport(env, JSON.parse(init.body), users));
+  }
+  throw new Error('unexpected addon call: ' + url);
+}
+const sync = () => runSync({ addonUrl: 'https://addon.test', secret: 's', fetchImpl: workerEndpoint });
+
+let installs = 0;
+/** A connected, verified install with its own fake AniList user. */
+async function install({ verified = true } = {}) {
+  const n = ++installs;
+  const key = 'k_' + String(n).padStart(32, '0');
+  await users.saveUser(key, { anilistToken: 'token-' + n, anilistUserId: n, anilistUser: 'user' + n, verified });
+  await addAccount(env, key);
+  if (verified) {
+    const db = await database(env);
+    await db.prepare('UPDATE accounts SET verified = 1, refresh_wanted = 0, lists_at = ? WHERE install_key = ?').bind(Date.now(), key).run();
+  }
+  return { key, user: n };
+}
+
+const NOW = { delayMinutes: 0, onlyListed: false };
+const play = (key, videoId, type = 'series', settings = NOW) => recordPlay(env, key, videoId, type, settings, { seasonCounts });
+
+async function makeDue(key) {
+  const db = await database(env);
+  await db.prepare('UPDATE plays SET due_at = ? WHERE install_key = ?').bind(Date.now() - 1000, key).run();
+}
+
+let passed = 0;
+async function test(name, fn) {
+  try {
+    await fn();
+    passed++;
+    console.log('  ok   ' + name);
+  } catch (err) {
+    console.log('  FAIL ' + name + '\n       ' + String(err.stack || err.message).split('\n').slice(0, 4).join('\n       '));
+    process.exitCode = 1;
+  }
+}
+
+console.log('tracking');
+
+await test('second cour: tt13706018 S1E14 becomes episode 2 of "Cour 2"', async () => {
+  const { key, user } = await install();
+  assert.equal((await play(key, 'tt13706018:1:14')).queued, true);
+  assert.equal(anilist.saves.length, 0, 'the worker itself never calls AniList');
+  await sync();
+  assert.deepEqual(
+    { status: entryOf(user, 142838).status, progress: entryOf(user, 142838).progress },
+    { status: 'CURRENT', progress: 2 });
+  assert.ok(entryOf(user, 142838).startedAt, 'start date is stamped on the first episode');
+  assert.equal(entryOf(user, 140960), undefined, 'the first cour is not touched');
+  assert.equal((await readQueue(env, key)).length, 0, 'queue is empty once AniList confirmed');
+  assert.equal((await readHistory(env, key))[0].title, 'SPY x FAMILY Cour 2');
+});
+
+await test('the same request arriving twice is queued once', async () => {
+  const { key } = await install();
+  await play(key, 'tt13706018:1:15');
+  assert.equal((await play(key, 'tt13706018:1:15')).reason, 'duplicate-request');
+  assert.equal((await readQueue(env, key)).length, 1);
+});
+
+await test('an earlier episode never lowers progress and leaves no log noise', async () => {
+  const { key, user } = await install();
+  await play(key, 'tt13706018:1:16'); await sync();              // Cour 2 episode 4
+  const saves = anilist.saves.length;
+  await play(key, 'tt13706018:1:14'); await sync();              // Cour 2 episode 2
+  assert.equal(anilist.saves.length, saves);
+  assert.equal(entryOf(user, 142838).progress, 4);
+  assert.equal((await readHistory(env, key)).length, 1, 'only the real update is logged');
+  assert.equal((await readQueue(env, key)).length, 0);
+});
+
+await test('the last episode completes the entry, and a completed entry is not reopened', async () => {
+  const { key, user } = await install();
+  await play(key, 'tt13706018:1:25'); await sync();
+  const entry = entryOf(user, 142838);
+  assert.equal(entry.status, 'COMPLETED');
+  assert.equal(entry.progress, 13);
+  assert.ok(entry.completedAt);
+
+  const saves = anilist.saves.length;
+  await play(key, 'tt13706018:1:20'); await sync();
+  assert.equal(anilist.saves.length, saves);
+  assert.equal((await readHistory(env, key))[0].reason, 'already-completed');
+});
+
+await test('absolute numbering: One Piece S21E5 is episode 895', async () => {
+  const { key, user } = await install();
+  await play(key, 'tt0388629:21:5'); await sync();
+  assert.equal(entryOf(user, 21).progress, 895);
+  assert.equal(entryOf(user, 21).status, 'CURRENT');
+});
+
+await test('past the end of an entry: Attack on Titan S4E30 follows the sequel links', async () => {
+  const { key, user } = await install();
+  await play(key, 'tt2560140:4:30'); await sync();
+  assert.equal(entryOf(user, 162314)?.status, 'COMPLETED', 'lands on Final Chapters Special 2');
+  assert.equal(entryOf(user, 131681), undefined);
+});
+
+await test('a movie by its own IMDb id is completed in one step', async () => {
+  const { key, user } = await install();
+  await play(key, 'tt0347149', 'movie'); await sync();
+  assert.equal(entryOf(user, 431)?.status, 'COMPLETED');
+});
+
+await test('a Kitsu id maps straight to its AniList entry', async () => {
+  const { key, user } = await install();
+  await play(key, 'kitsu:46474:3'); await sync();                // Frieren
+  assert.equal(entryOf(user, 154587)?.progress, 3);
+});
+
+await test('something that is not anime is ignored without a trace', async () => {
+  const { key } = await install();
+  const out = await play(key, 'tt0903747:1:1');                  // Breaking Bad
+  assert.equal(out.queued, false);
+  assert.equal((await readQueue(env, key)).length, 0);
+  assert.equal((await readHistory(env, key)).length, 0);
+});
+
+await test('"only shows on my list" leaves a new show alone', async () => {
+  const { key, user } = await install();
+  await play(key, 'tt22248376:1:1', 'series', { delayMinutes: 0, onlyListed: true }); await sync();
+  assert.equal(entryOf(user, 154587), undefined);
+  assert.equal((await readHistory(env, key))[0].reason, 'not-on-list');
+});
+
+await test('AniList unreachable: the play stays queued and a later pass writes it', async () => {
+  const { key, user } = await install();
+  await play(key, 'tt22248376:1:4');
+  anilist.rateLimited = 5;
+  await sync();
+  anilist.rateLimited = 0;
+  assert.equal(entryOf(user, 154587), undefined);
+  const [queued] = await readQueue(env, key);
+  assert.equal(queued.tries, 1);
+  assert.ok(queued.dueAt > Date.now(), 'the retry is scheduled for later');
+
+  await sync();
+  assert.equal(entryOf(user, 154587), undefined, 'not retried before its time');
+  await makeDue(key);
+  await sync();
+  assert.equal(entryOf(user, 154587)?.progress, 4);
+  assert.equal((await readQueue(env, key)).length, 0);
+});
+
+await test('waiting time: a wrong episode followed by the right one counts only the right one', async () => {
+  const { key, user } = await install();
+  const wait = { delayMinutes: 5, onlyListed: false };
+  await play(key, 'tt22248376:1:7', 'series', wait);             // opened by mistake
+  await play(key, 'tt22248376:1:6', 'series', wait);             // the one actually watched
+  const queue = await readQueue(env, key);
+  assert.equal(queue.length, 1, 'one queued play per show');
+  assert.equal(queue[0].videoId, 'tt22248376:1:6');
+
+  await sync();
+  assert.equal(entryOf(user, 154587), undefined, 'nothing is written during the wait');
+  await makeDue(key);
+  await sync();
+  assert.equal(entryOf(user, 154587)?.progress, 6);
+});
+
+await test('a newer play that arrives while the sync job is working is not lost', async () => {
+  const { key, user } = await install();
+  await play(key, 'tt22248376:1:10');
+  // Between the job taking the work and reporting back, the next episode starts.
+  beforeReport = async () => { await play(key, 'tt22248376:1:11'); };
+  await sync();
+  assert.equal(entryOf(user, 154587)?.progress, 10);
+  const queue = await readQueue(env, key);
+  assert.equal(queue.length, 1, 'the newer play is still queued');
+  assert.equal(queue[0].videoId, 'tt22248376:1:11');
+  await sync();
+  assert.equal(entryOf(user, 154587)?.progress, 11);
+});
+
+await test('expired AniList login is reported, not retried forever', async () => {
+  const { key, user } = await install();
+  anilist.badTokens.add('token-' + user);
+  await play(key, 'tt22248376:1:9'); await sync();
+  assert.equal((await readQueue(env, key)).length, 0);
+  assert.equal((await readHistory(env, key))[0].reason, 'anilist-login-expired');
+  assert.equal((await users.getUser(key)).loginExpired, true);
+});
+
+console.log('\nlists');
+
+await test('a new login is checked with AniList, then its lists are fetched and stored', async () => {
+  const { key, user } = await install({ verified: false });
+  anilist.entries.set(`${user}:154587`, { status: 'CURRENT', progress: 5, updatedAt: 100 });
+  anilist.entries.set(`${user}:21`, { status: 'PLANNING', progress: 0, updatedAt: 50 });
+  assert.equal(await readLists(env, key), null, 'nothing stored before the first sync');
+
+  await sync();
+  assert.equal((await users.getUser(key)).verified, true);
+  assert.equal((await getAccount(env, key)).verified, 1);
+  const record = await readLists(env, key);
+  const watching = metasForCatalog(record, 'Watching');
+  assert.deepEqual(watching.map(m => m.id), ['tt22248376']);
+  assert.match(watching[0].description, /Watched 5\/28 · Next: S1 E6/);
+  assert.deepEqual(metasForCatalog(record, 'Planning').map(m => m.id), ['tt0388629']);
+});
+
+await test('seasons of one show share a row, and the row is the one to watch next', async () => {
+  const item = (id, title, episodes, progress, status, updatedAt) =>
+    ({ id, title, format: 'TV', episodes, progress, status, updatedAt, genres: [] });
+  const list = (name, status, entries, custom = false) => ({ name, status, custom, entries });
+
+  // Both planned, the later season added last: the row is still the first season.
+  const planned = { lists: [list('Planning', 'PLANNING', [
+    item(11741, 'Fate/Zero Season 2', 12, 0, 'PLANNING', 200),
+    item(10087, 'Fate/Zero', 13, 0, 'PLANNING', 100),
+  ])] };
+  const rows = metasForCatalog(planned, 'Planning');
+  assert.deepEqual(rows.map(m => m.name), ['Fate/Zero']);
+  assert.match(rows[0].description, /^13 episodes\nAlso on this list: Fate\/Zero Season 2/);
+
+  // First part finished: the row moves on to the second.
+  const mixed = { lists: [list('Spy', null, [
+    item(140960, 'SPY x FAMILY', 12, 12, 'COMPLETED', 300),
+    item(142838, 'SPY x FAMILY Cour 2', 13, 0, 'PLANNING', 100),
+  ], true)] };
+  const row = metasForCatalog(mixed, 'Spy')[0];
+  assert.equal(row.name, 'SPY x FAMILY Cour 2');
+  assert.match(row.description, /Starts at S1 E13\nAlso on this list: SPY x FAMILY/);
+});
+
+await test('a login AniList rejects is removed', async () => {
+  const { key, user } = await install({ verified: false });
+  anilist.badTokens.add('token-' + user);
+  await sync();
+  assert.equal(await users.getUser(key), null);
+  assert.equal(await getAccount(env, key), null);
+});
+
+await test('unchanged lists are not stored again; a tracked episode shows up in the list', async () => {
+  const { key, user } = await install({ verified: false });
+  anilist.entries.set(`${user}:154587`, { status: 'CURRENT', progress: 5, updatedAt: 100 });
+  await sync();
+  const db = await database(env);
+
+  await db.prepare('UPDATE accounts SET refresh_wanted = 1 WHERE install_key = ?').bind(key).run();
+  const writes = env.USER_TOKENS.writes;
+  const fetches = anilist.listFetches;
+  await sync();
+  assert.equal(anilist.listFetches, fetches + 1, 'AniList was asked');
+  assert.equal(env.USER_TOKENS.writes, writes, 'but nothing changed, so nothing was stored');
+  assert.equal((await getAccount(env, key)).refresh_wanted, 0);
+
+  await play(key, 'tt22248376:1:6'); await sync();
+  const row = metasForCatalog(await readLists(env, key), 'Watching')[0];
+  assert.match(row.description, /Watched 6\/28/);
+});
+
+await test('lists that are in use are refreshed once they are 10 minutes old, idle ones are left alone', async () => {
+  const { key, user } = await install({ verified: false });
+  anilist.entries.set(`${user}:21`, { status: 'CURRENT', progress: 1, updatedAt: 1 });
+  await sync();
+  const db = await database(env);
+  const fetches = anilist.listFetches;
+
+  await sync();
+  assert.equal(anilist.listFetches, fetches, 'fresh lists are not fetched again');
+
+  const elevenMinutesAgo = Date.now() - 11 * 60000;
+  await db.prepare('UPDATE accounts SET lists_at = ? WHERE install_key = ?').bind(elevenMinutesAgo, key).run();
+  await sync();
+  assert.equal(anilist.listFetches, fetches, 'old lists nobody is looking at are left alone');
+
+  await db.prepare('UPDATE accounts SET lists_requested_at = ? WHERE install_key = ?').bind(Date.now(), key).run();
+  await sync();
+  assert.equal(anilist.listFetches, fetches + 1, 'old lists that are being shown are refreshed');
+});
+
+console.log(`\n${passed} passed${process.exitCode ? ', with failures' : ''}`);
