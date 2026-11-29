@@ -21,7 +21,8 @@ import { decidePlay } from './tracker.js';
  * @param {string} options.secret     the shared SYNC_SECRET
  * @param {typeof fetch} [options.fetchImpl]
  * @param {(line: string) => void} [options.log]
- * @returns {Promise<{ plays: number, updated: number, retrying: number, listsFetched: number, listsChanged: number, problems: string[] }>}
+ * @returns {Promise<{ plays: number, updated: number, retrying: number, listsFetched: number, listsChanged: number, problems: string[], waitMs: number|null }>}
+ *   waitMs: how long until the next queued play is due, or null when nothing is waiting
  */
 export async function runSync({ addonUrl, secret, fetchImpl = fetch, log = () => {} }) {
   const base = String(addonUrl).replace(/\/+$/, '');
@@ -33,7 +34,9 @@ export async function runSync({ addonUrl, secret, fetchImpl = fetch, log = () =>
 
   const accounts = new Map((work.accounts || []).map(a => [a.key, a]));
   const report = { accounts: [], plays: [] };
-  const summary = { plays: 0, updated: 0, retrying: 0, listsFetched: 0, listsChanged: 0, problems: [] };
+  const summary = { plays: 0, updated: 0, retrying: 0, listsFetched: 0, listsChanged: 0, problems: [], waitMs: null };
+  // Measured on the worker's clock, so this machine's clock does not matter.
+  if (work.nextDueAt != null) summary.waitMs = Math.max(0, work.nextDueAt - work.now);
   const touched = new Set();
 
   for (const play of work.plays || []) {
@@ -95,4 +98,40 @@ export async function runSync({ addonUrl, secret, fetchImpl = fetch, log = () =>
     if (!res.ok) throw new Error(`The addon answered ${res.status} to the sync report`);
   }
   return summary;
+}
+
+/**
+ * Run passes until nothing is queued any more.
+ *
+ * A play is written a few minutes after it starts (the user's waiting time).
+ * A run that was started because of that play arrives early, so it stays and
+ * looks again until the play is due. Looking again every `pollMs` rather
+ * than sleeping straight through also catches a play that arrives, or is
+ * replaced, in the meantime.
+ *
+ * Stops when nothing is waiting, or when what is waiting is further off than
+ * this run may last (a retry an hour away is left to a later run).
+ *
+ * @param {object} options  everything runSync takes, plus:
+ * @param {number} [options.maxMs]   the longest this may run
+ * @param {number} [options.pollMs]  the longest sleep between two passes
+ * @param {(ms: number) => Promise<void>} [options.sleep]
+ * @param {() => number} [options.now]
+ */
+export async function runUntilIdle({ maxMs = 25 * 60000, pollMs = 20000, sleep, now = Date.now, ...options }) {
+  const pause = sleep || (ms => new Promise(resolve => setTimeout(resolve, ms)));
+  const started = now();
+  const total = { passes: 0, plays: 0, updated: 0, retrying: 0, listsFetched: 0, listsChanged: 0, problems: [] };
+
+  for (;;) {
+    const s = await runSync(options);
+    total.passes++;
+    for (const key of ['plays', 'updated', 'retrying', 'listsFetched', 'listsChanged']) total[key] += s[key];
+    total.problems.push(...s.problems);
+
+    if (s.waitMs == null) break;
+    if (now() - started + s.waitMs > maxMs) break;
+    await pause(Math.min(s.waitMs + 1500, pollMs));
+  }
+  return total;
 }

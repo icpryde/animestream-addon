@@ -42,6 +42,12 @@ const SCHEMA = [
      id INTEGER PRIMARY KEY CHECK (id = 1),
      last_seen INTEGER NOT NULL
    )`,
+  // The last time the worker asked the sync job's host to run it (lib/dispatch.js).
+  `CREATE TABLE IF NOT EXISTS dispatch (
+     id INTEGER PRIMARY KEY CHECK (id = 1),
+     at INTEGER NOT NULL,
+     status TEXT NOT NULL
+   )`,
 ];
 
 const prepared = new WeakSet();
@@ -117,6 +123,34 @@ export async function agentLastSeen(env) {
   if (!db) return null;
   const row = await db.prepare('SELECT last_seen FROM agent WHERE id = 1').first();
   return row?.last_seen || null;
+}
+
+/**
+ * Take the turn to ask for a sync run. False when another request did so
+ * less than `minGapMs` ago: one statement, so two requests arriving together
+ * cannot both win.
+ */
+export async function claimDispatch(env, minGapMs, now = Date.now()) {
+  const db = await database(env);
+  if (!db) return false;
+  const result = await db.prepare(
+    `INSERT INTO dispatch (id, at, status) VALUES (1, ?1, 'sending')
+     ON CONFLICT(id) DO UPDATE SET at = excluded.at, status = 'sending' WHERE dispatch.at <= ?1 - ?2`
+  ).bind(now, minGapMs).run();
+  return (result?.meta?.changes || 0) > 0;
+}
+
+export async function noteDispatchResult(env, status) {
+  const db = await database(env);
+  if (!db) return;
+  await db.prepare('UPDATE dispatch SET status = ? WHERE id = 1').bind(String(status).slice(0, 120)).run();
+}
+
+/** { at, status } of the last request for a sync run, or null. */
+export async function readDispatch(env) {
+  const db = await database(env);
+  if (!db) return null;
+  return db.prepare('SELECT at, status FROM dispatch WHERE id = 1').first();
 }
 
 export async function addHistory(env, installKey, event, keep = 40) {

@@ -11,6 +11,11 @@ ANILIST_CLIENT_ID = "58400"
 # Optional: lock this instance to your own AniList account(s), comma-separated
 # user ids. Empty = anyone who finds the address can connect their own account.
 ALLOWED_ANILIST_USERS = "595782"
+# Where the sync job runs (GitHub Actions). With the secret
+# GITHUB_DISPATCH_TOKEN set, the worker starts it the moment there is work.
+GITHUB_REPO = "icpryde/animestream-addon"
+GITHUB_WORKFLOW = "anilist-sync.yml"
+GITHUB_REF = "personal"
 
 # No cron: AniList blocks Cloudflare, so the AniList work is done by the sync
 # job (agent/sync.mjs) running somewhere else. An empty list removes the

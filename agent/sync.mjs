@@ -10,6 +10,10 @@
  *   node agent/sync.mjs --loop 60  keep running, one pass every 60 seconds
  *   node agent/sync.mjs --quiet    one pass that prints no titles, episodes or
  *                                  counts: for logs anyone can read (GitHub)
+ *   node agent/sync.mjs --wait 25  stay until nothing is queued any more
+ *                                  (25 minutes at most): for a run started
+ *                                  because an episode began, which arrives
+ *                                  before that episode is due to be written
  *   node agent/sync.mjs --probe    only check that AniList answers from here
  *
  * Settings come from the environment or from agent/.env:
@@ -20,7 +24,7 @@
 import { readFileSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { runSync } from '../cloudflare-worker/lib/agent.js';
+import { runSync, runUntilIdle } from '../cloudflare-worker/lib/agent.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -66,15 +70,18 @@ if (!settings.ADDON_URL || !settings.SYNC_SECRET) {
 const stamp = () => new Date().toISOString().replace('T', ' ').slice(0, 19);
 const log = line => console.log(`${stamp()}  ${line}`);
 const quiet = process.argv.includes('--quiet');
+const waitAt = process.argv.indexOf('--wait');
+const waitMinutes = waitAt === -1 ? 0 : Math.min(60, Math.max(1, parseInt(process.argv[waitAt + 1], 10) || 25));
 
 async function pass() {
   try {
-    const s = await runSync({ addonUrl: settings.ADDON_URL, secret: settings.SYNC_SECRET, log: quiet ? () => {} : log });
+    const options = { addonUrl: settings.ADDON_URL, secret: settings.SYNC_SECRET, log: quiet ? () => {} : log };
+    const s = waitMinutes ? await runUntilIdle({ ...options, maxMs: waitMinutes * 60000 }) : await runSync(options);
     if (quiet) {
       // What was watched, and when, stays out of the log. The addon's own
       // settings page has the full activity list.
       for (const problem of s.problems) log('problem: ' + problem);
-      log(s.problems.length ? 'pass finished with problems' : 'pass finished');
+      log(s.problems.length ? 'finished with problems' : 'finished');
       return s.problems.length === 0;
     }
     const parts = [];

@@ -45,7 +45,7 @@ export function checkSyncAuth(request, env) {
  */
 export async function buildWork(env, getUser) {
   const db = await database(env);
-  if (!db) return { now: Date.now(), accounts: [], plays: [] };
+  if (!db) return { now: Date.now(), accounts: [], plays: [], nextDueAt: null };
   await touchAgent(env);
 
   const now = Date.now();
@@ -75,7 +75,11 @@ export async function buildWork(env, getUser) {
     });
   }
 
-  return { now, accounts, plays };
+  // The earliest queued play that is not due yet, so a run that is already
+  // going can wait for it instead of leaving it to the next one.
+  const next = await db.prepare('SELECT MIN(due_at) AS due FROM plays WHERE due_at > ?').bind(now).first();
+
+  return { now, accounts, plays, nextDueAt: next?.due ?? null };
 }
 
 /**

@@ -4,15 +4,19 @@ name: AniList sync
 # does the AniList side from GitHub's servers instead: it fetches the lists
 # the addon shows and writes the episodes that were watched (agent/sync.mjs).
 #
+# It is started two ways. The addon starts it (workflow_dispatch) the moment
+# an episode begins or lists are opened, and the run then stays until that
+# episode has been written. The timer is the safety net for anything missed.
+#
 # Needs two repository secrets:
 #   ADDON_URL    the addon's address
 #   SYNC_SECRET  the same value as the worker's SYNC_SECRET
 #
-# The log says only whether a pass finished. What was watched is not printed.
+# The log says only whether a run finished. What was watched is not printed.
 
 on:
   schedule:
-    - cron: '3-59/5 * * * *'
+    - cron: '7-59/15 * * * *'
   workflow_dispatch:
 
 permissions:
@@ -25,7 +29,7 @@ concurrency:
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
         with:
@@ -42,7 +46,7 @@ jobs:
         run: node agent/sync.mjs --probe
 
       - name: Sync
-        run: node agent/sync.mjs --quiet
+        run: node agent/sync.mjs --quiet --wait 25
         env:
           ADDON_URL: ${{ secrets.ADDON_URL }}
           SYNC_SECRET: ${{ secrets.SYNC_SECRET }}

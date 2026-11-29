@@ -32,9 +32,11 @@ split in two:
   queue. It never talks to AniList.
 - **The sync job** (`agent/sync.mjs`) runs anywhere that is not Cloudflare.
   Each pass asks the addon what needs doing, does it against AniList, and
-  reports back. Here it runs on GitHub Actions every five minutes
-  (`.github/workflows/anilist-sync.yml`); `node agent/sync.mjs --loop 60` runs
-  it on a Mac or a server instead.
+  reports back. Here it runs on GitHub Actions
+  (`.github/workflows/anilist-sync.yml`): the addon starts a run the moment
+  an episode begins, and a timer every fifteen minutes catches anything
+  missed. `node agent/sync.mjs --loop 60` runs it on a Mac or a server
+  instead.
 
 ## Running your own
 
@@ -48,6 +50,11 @@ split in two:
    `node cloudflare-worker/upload-to-kv.js filters index titles`.
 4. Give the sync job the same two values, as repository secrets `ADDON_URL`
    and `SYNC_SECRET` for GitHub Actions, or in `agent/.env` to run it yourself.
+   To let the addon start the GitHub run itself, set `GITHUB_REPO` in
+   `wrangler.toml` and store a fine-grained GitHub token that has
+   "Actions: Read and write" on that one repository with
+   `npx wrangler secret put GITHUB_DISPATCH_TOKEN`. Without it the timer
+   alone drives the job.
 5. Open `/configure` on the addon, log in with AniList, and install.
 
 ## Checks

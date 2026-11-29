@@ -13,7 +13,8 @@ import { mapInfo, resolveVideo } from './lib/idmap.js';
 import { readLists, deleteLists, metasForCatalog, describeLists } from './lib/lists.js';
 import { recordPlay, readQueue } from './lib/tracker.js';
 import { buildFallbackMeta, parseMetaId } from './lib/meta.js';
-import { addAccount, removeAccount, getAccount, wantRefresh, noteListsRequested, readHistory, agentLastSeen } from './lib/db.js';
+import { addAccount, removeAccount, getAccount, wantRefresh, noteListsRequested, readHistory, agentLastSeen, readDispatch } from './lib/db.js';
+import { requestSyncRun, dispatchConfigured } from './lib/dispatch.js';
 import { checkSyncAuth, buildWork, applyReport } from './lib/sync.js';
 import { LOGO_PNG_BASE64 } from './lib/logo.js';
 
@@ -1374,10 +1375,16 @@ const CONFIGURE_HTML = `<!doctype html>
       // in for a while, updates and list refreshes are waiting for it.
       if (!account.syncLastSeen) {
         rows.push('<div><span style="color:#ef4444">&#9679;</span> The sync job has never run. Lists and updates start once it does.</div>');
-      } else if (Date.now() - account.syncLastSeen > 15 * 60000) {
+      } else if (Date.now() - account.syncLastSeen > 45 * 60000) {
         rows.push('<div><span style="color:#eab308">&#9679;</span> The sync job last ran ' + timeAgo(account.syncLastSeen) + '. Updates are queued and will be written when it runs again.</div>');
       } else {
         rows.push('<div style="opacity:.7">Sync job ran ' + timeAgo(account.syncLastSeen) + (account.listsFetchedAt ? ' &middot; lists from AniList ' + timeAgo(account.listsFetchedAt) : '') + '</div>');
+      }
+      // The worker normally starts the sync job itself when there is work.
+      // If that stops working (an expired GitHub token), the timer still
+      // runs it, only later.
+      if (account.trigger && account.trigger.on && account.trigger.status && account.trigger.status !== 'ok' && account.trigger.status !== 'sending') {
+        rows.push('<div><span style="color:#eab308">&#9679;</span> Could not start the sync job on demand (' + escapeHtml(account.trigger.status) + '). Updates still arrive, a little later.</div>');
       }
       (account.pending || []).forEach(q => {
         const mins = Math.max(0, Math.ceil((q.dueAt - Date.now()) / 60000));
@@ -4390,7 +4397,16 @@ export default {
         const record = await readLists(env, config.userId);
         const state = record ? 'ready' : 'waiting-for-sync';
         // Tell the sync job these lists are in use, so it keeps them fresh.
-        if (config.userId) ctx.waitUntil(noteListsRequested(env, config.userId).catch(() => {}));
+        // Lists that have gone stale also ask for a run now (at most one
+        // every two minutes), so the next look at the row is current.
+        if (config.userId) {
+          const stale = !record || Date.now() - record.at > 10 * 60000;
+          ctx.waitUntil(
+            noteListsRequested(env, config.userId)
+              .then(() => (stale ? requestSyncRun(env, { minGapMs: 120000 }) : null))
+              .catch(() => {})
+          );
+        }
         const allMetas = metasForCatalog(record, listName);
         const listSkip = parseInt(extra.skip) || 0;
         let listMetas = allMetas.slice(listSkip, listSkip + PAGE_SIZE);
@@ -4510,6 +4526,8 @@ export default {
       if (config.userId && env.USER_TOKENS) {
         const settings = { delayMinutes: config.watchDelayMinutes, onlyListed: config.onlyListed };
         const work = recordPlay(env, config.userId, safeDecode(rawId), type, settings, trackerDeps())
+          // Something to write: have the sync job start now, not at its next timer.
+          .then(result => (result?.queued ? requestSyncRun(env) : null))
           .catch(err => console.error('[Track] recordPlay failed:', err.message));
         // waitUntil keeps the write alive after the response has gone out.
         ctx.waitUntil(work);
@@ -4644,6 +4662,8 @@ export default {
       }, env);
       if (!saved) return jsonResponse({ error: 'Could not store the login.' }, { status: 500 });
       await addAccount(env, key);
+      // Check the login and fetch the lists now rather than at the next timer.
+      ctx.waitUntil(requestSyncRun(env).catch(() => {}));
       return jsonResponse({ key, user: { id: viewer.id, name: viewer.name } });
     }
 
@@ -4653,13 +4673,17 @@ export default {
       const user = key ? await getUserTokens(key, env) : null;
       if (!user?.anilistUserId) return jsonResponse({ connected: false });
 
-      if (url.searchParams.get('refresh') === '1') await wantRefresh(env, key);
-      const [record, account, history, queue, lastSeen] = await Promise.all([
+      if (url.searchParams.get('refresh') === '1') {
+        await wantRefresh(env, key);
+        ctx.waitUntil(requestSyncRun(env, { minGapMs: 30000 }).catch(() => {}));
+      }
+      const [record, account, history, queue, lastSeen, trigger] = await Promise.all([
         readLists(env, key),
         getAccount(env, key),
         readHistory(env, key),
         readQueue(env, key),
-        agentLastSeen(env)
+        agentLastSeen(env),
+        readDispatch(env)
       ]);
       return jsonResponse({
         connected: true,
@@ -4671,6 +4695,8 @@ export default {
         history,
         pending: queue.map(q => ({ videoId: q.videoId, at: q.at, dueAt: q.dueAt, tries: q.tries, lastError: q.lastError })),
         syncLastSeen: lastSeen,
+        // Whether the worker can start the sync job itself, and how the last try went.
+        trigger: { on: dispatchConfigured(env), at: trigger?.at || null, status: trigger?.status || null },
         map: mapInfo()
       });
     }
@@ -4698,13 +4724,17 @@ export default {
     }
 
     // ===== SYNC JOB ENDPOINTS (shared secret) =====
-    if (path === '/api/sync/work' || path === '/api/sync/report') {
+    if (path === '/api/sync/work' || path === '/api/sync/report' || path === '/api/sync/trigger') {
       const auth = checkSyncAuth(request, env);
       if (auth === 'unconfigured') return jsonResponse({ error: 'SYNC_SECRET is not set on this server.' }, { status: 503 });
       if (auth !== 'ok') return jsonResponse({ error: 'Not allowed' }, { status: 401 });
 
       if (path === '/api/sync/work' && request.method === 'GET') {
         return jsonResponse(await buildWork(env, key => getUserTokens(key, env)));
+      }
+      // Ask for a sync run by hand, to check the GitHub token works.
+      if (path === '/api/sync/trigger' && request.method === 'POST') {
+        return jsonResponse(await requestSyncRun(env, { minGapMs: 0 }));
       }
       if (path === '/api/sync/report' && request.method === 'POST') {
         let report;

@@ -17,7 +17,9 @@ import { FakeKV, FakeD1 } from './fakes.mjs';
 import { recordPlay, readQueue } from '../lib/tracker.js';
 import { addAccount, readHistory, getAccount, database } from '../lib/db.js';
 import { buildWork, applyReport } from '../lib/sync.js';
-import { runSync } from '../lib/agent.js';
+import { runSync, runUntilIdle } from '../lib/agent.js';
+import { requestSyncRun } from '../lib/dispatch.js';
+import { readDispatch } from '../lib/db.js';
 import { readLists, metasForCatalog } from '../lib/lists.js';
 
 const tv = (id, episodes, title, sequel, extra = {}) => ({
@@ -400,6 +402,71 @@ await test('lists that are in use are refreshed once they are 10 minutes old, id
   await db.prepare('UPDATE accounts SET lists_requested_at = ? WHERE install_key = ?').bind(Date.now(), key).run();
   await sync();
   assert.equal(anilist.listFetches, fetches + 1, 'old lists that are being shown are refreshed');
+});
+
+console.log('\nstarting the sync job on demand');
+
+await test('a run that arrives before an episode is due stays until it has been written', async () => {
+  const { key, user } = await install();
+  await play(key, 'tt22248376:1:3', 'series', { delayMinutes: 5, onlyListed: false });
+
+  // The run was started the moment the episode began: nothing is due yet.
+  const early = await sync();
+  assert.equal(early.plays, 0);
+  assert.ok(early.waitMs > 4 * 60000 && early.waitMs <= 5 * 60000, 'the pass says how long until the play is due');
+  assert.equal(entryOf(user, 154587), undefined);
+
+  // Time passing, without the waiting: each sleep moves the queue that much closer.
+  const db = await database(env);
+  const slept = [];
+  const sleep = async ms => {
+    slept.push(ms);
+    await db.prepare('UPDATE plays SET due_at = due_at - ?').bind(ms).run();
+  };
+  const total = await runUntilIdle({ addonUrl: 'https://addon.test', secret: 's', fetchImpl: workerEndpoint, sleep });
+
+  assert.equal(entryOf(user, 154587).progress, 3, 'written once it came due');
+  assert.equal(total.updated, 1);
+  assert.equal((await readQueue(env, key)).length, 0);
+  assert.ok(slept.every(ms => ms <= 20000), 'it looks again at least every 20 seconds');
+  assert.ok(slept.reduce((a, b) => a + b, 0) >= 4 * 60000, 'and waited the episode out');
+});
+
+await test('a run does not wait for a retry that is further off than it may last', async () => {
+  const { key } = await install();
+  await play(key, 'tt22248376:1:4', 'series', { delayMinutes: 5, onlyListed: false });
+  const slept = [];
+  const total = await runUntilIdle({
+    addonUrl: 'https://addon.test', secret: 's', fetchImpl: workerEndpoint,
+    maxMs: 2 * 60000, sleep: async ms => { slept.push(ms); },
+  });
+  assert.equal(total.passes, 1);
+  assert.deepEqual(slept, []);
+  await makeDue(key); await sync();   // leave the queue clean for the next test
+});
+
+await test('the worker asks GitHub to start the job, once, and remembers how it went', async () => {
+  const calls = [];
+  const github = status => async (url, init) => { calls.push({ url, init }); return new Response(null, { status }); };
+  const gh = { ...env, GITHUB_REPO: 'someone/addon', GITHUB_DISPATCH_TOKEN: 'ghp_test', GITHUB_REF: 'personal' };
+
+  assert.deepEqual(await requestSyncRun(env, { fetchImpl: github(204) }), { sent: false, reason: 'not-configured' });
+  assert.equal(calls.length, 0, 'without a token nothing is sent');
+
+  const first = await requestSyncRun(gh, { fetchImpl: github(204) });
+  assert.equal(first.sent, true);
+  assert.equal(calls[0].url, 'https://api.github.com/repos/someone/addon/actions/workflows/anilist-sync.yml/dispatches');
+  assert.equal(calls[0].init.headers.Authorization, 'Bearer ghp_test');
+  assert.deepEqual(JSON.parse(calls[0].init.body), { ref: 'personal' });
+  assert.equal((await readDispatch(env)).status, 'ok');
+
+  const again = await requestSyncRun(gh, { fetchImpl: github(204) });
+  assert.deepEqual(again, { sent: false, reason: 'asked-moments-ago' });
+  assert.equal(calls.length, 1, 'a second request right behind the first is not sent');
+
+  const refused = await requestSyncRun(gh, { minGapMs: 0, fetchImpl: github(401) });
+  assert.equal(refused.sent, false);
+  assert.equal((await readDispatch(env)).status, 'GitHub answered 401', 'an expired token is visible, not silent');
 });
 
 console.log(`\n${passed} passed${process.exitCode ? ', with failures' : ''}`);
