@@ -87,6 +87,11 @@ const FILES = {
     path: path.join(DATA_DIR, 'id-mappings.json'),
     desc: 'ID mappings',
   },
+  rows: {
+    key: `rows:${CACHE_BUSTER}`,
+    path: path.join(DATA_DIR, 'rows.json'),
+    desc: "The addon's own rows, from AniList (scripts/build-rows.mjs)",
+  },
   index: {
     key: `idx:${CACHE_BUSTER}`,
     gen: 'index',

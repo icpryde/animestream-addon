@@ -2,8 +2,10 @@ name: Weekly refresh
 
 # Keeps the addon current without anyone touching it:
 #
-#   - the stock rows and search (this season's shows, airing status), from
-#     Jikan and AniList
+#   - the addon's own rows (trending, top rated, this season, airing, the
+#     film rows), from AniList
+#   - the search index (this season's shows, airing status), from Jikan and
+#     AniList
 #   - the table that matches seasons and episodes to AniList entries, from
 #     Fribb/anime-lists, so a show that starts airing later is still tracked
 #
@@ -42,8 +44,17 @@ jobs:
       - name: Install the Cloudflare tool
         run: npm install --no-save --no-audit --no-fund wrangler@4
 
-      # Either refresh can fail on its own (a source being down) without
-      # stopping the other: what did work is still published.
+      # Each refresh can fail on its own (a source being down) without
+      # stopping the others: what did work is still published.
+      - name: Refresh the rows from AniList
+        id: rows
+        continue-on-error: true
+        run: node scripts/build-rows.mjs
+
+      - name: Put the rows back if their refresh failed part-way
+        if: steps.rows.outcome == 'failure'
+        run: git checkout -- data/rows.json
+
       - name: Refresh the catalog (this season, airing status)
         id: catalog
         continue-on-error: true
@@ -71,19 +82,19 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/catalog.json data/catalog.json.gz data/filter-options.json cloudflare-worker/lib/anime-map.json
+          git add data/rows.json data/catalog.json data/catalog.json.gz data/filter-options.json cloudflare-worker/lib/anime-map.json
           git diff --staged --quiet || git commit -m "Weekly refresh: $(date -u '+%Y-%m-%d')"
           git push
 
       - name: Upload the catalog to Cloudflare
-        run: node cloudflare-worker/upload-to-kv.js filters index titles
+        run: node cloudflare-worker/upload-to-kv.js rows filters index titles
 
       - name: Deploy the addon
         working-directory: cloudflare-worker
         run: npx wrangler deploy
 
       - name: Say so if a refresh was skipped
-        if: steps.catalog.outcome == 'failure' || steps.map.outcome == 'failure'
+        if: steps.rows.outcome == 'failure' || steps.catalog.outcome == 'failure' || steps.map.outcome == 'failure'
         run: |
-          echo "catalog refresh: ${{ steps.catalog.outcome }}, matching table refresh: ${{ steps.map.outcome }}"
+          echo "rows refresh: ${{ steps.rows.outcome }}, catalog refresh: ${{ steps.catalog.outcome }}, matching table refresh: ${{ steps.map.outcome }}"
           exit 1

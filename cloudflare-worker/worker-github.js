@@ -20,7 +20,11 @@ import { checkSyncAuth, buildWork, applyReport } from './lib/sync.js';
 import { LOGO_PNG_BASE64 } from './lib/logo.js';
 import { NOTICE_PNG_BASE64 } from './lib/notice-image.js';
 import { NOTICE_ID, loginNotice, loginState, noticeDetail } from './lib/notice.js';
-import { newMovies, popularMovies, topRatedMovies, upcomingMovies } from './lib/movies.js';
+import {
+  trendingSeries, popularSeries, topRatedSeries, seasonSeries, airingSeries, AIRING_SOONEST,
+  newFilms, popularFilms, topRatedFilms, upcomingFilms,
+  genreOptions as genreOptionsFor, seasonOptions as seasonOptionsFor, rowMetas,
+} from './lib/rows.js';
 
 // ===== CONFIGURATION =====
 const GITHUB_RAW_BASE = 'https://raw.githubusercontent.com/Zen0-99/animestream-addon/master/data';
@@ -28,7 +32,7 @@ const CACHE_TTL = 21600; // 6 hours cache for GitHub data (catalog is static, ra
 const CACHE_BUSTER = 'v17'; // Change this to bust cache after catalog updates (also names the KV catalog keys)
 // Folded into edge-cached responses only. Bump when a deploy changes what a
 // cached response says (manifest name, ids, page layout) without new data.
-const RESPONSE_CACHE_VERSION = 'r6';
+const RESPONSE_CACHE_VERSION = 'r7';
 // Part of the icon's address, so apps and browsers fetch a redrawn icon at once.
 const LOGO_VERSION = '2';
 const MANIFEST_CACHE_TTL = 3600; // 1 hour: a renamed or re-versioned addon shows up the same day
@@ -232,6 +236,7 @@ function canonExtra(extraStr) {
 
 const BUILTIN_CATALOG_IDS = new Set([
   'anime-top-rated', 'anime-season-releases', 'anime-airing', 'anime-movies',
+  'anime-trending', 'anime-popular',
   'anime-movies-new', 'anime-movies-popular', 'anime-movies-upcoming',
 ]);
 const SEARCH_CATALOG_IDS = new Set(['anime-search', 'anime-series-search', 'anime-movies-search']);
@@ -1001,6 +1006,8 @@ const CONFIGURE_HTML = `<!doctype html>
             <select id="catalogPicker" class="control" size="1">
               <option value="">Select catalogs to add...</option>
               <optgroup label="Default Catalogs">
+                <option value="trending">Trending Now</option>
+                <option value="popular">Most Popular</option>
                 <option value="top">Top Rated</option>
                 <option value="season">Season Releases</option>
                 <option value="airing">Currently Airing</option>
@@ -1125,7 +1132,7 @@ const CONFIGURE_HTML = `<!doctype html>
     // RPDB element
     const rpdbApiKeyEl = $('#rpdbApiKey');
 
-    const CATALOG_NAMES = { top: 'Top Rated', season: 'Season Releases', airing: 'Currently Airing', movies: 'Top Rated Movies',
+    const CATALOG_NAMES = { trending: 'Trending Now', popular: 'Most Popular', top: 'Top Rated', season: 'Season Releases', airing: 'Currently Airing', movies: 'Top Rated Movies',
       movies_new: 'New Movies', movies_popular: 'Popular Movies', movies_upcoming: 'Upcoming Movies' };
     const anilistListsGroup = $('#anilistListsGroup');
     const malListsGroup = $('#malListsGroup');
@@ -3254,20 +3261,86 @@ function handleMovies(catalogData, genreFilter, config) {
       filtered.sort((a, b) => (b.rating || 0) - (a.rating || 0));
     }
   } else {
-    // No filter chosen: the best-rated films, one per franchise (lib/movies.js).
-    // Sorted by rating alone, the row was one franchise many times over.
-    filtered = topRatedMovies(filtered);
+    filtered.sort((a, b) => (b.rating || 0) - (a.rating || 0));
   }
   
   return filtered;
 }
 
-/** The other film rows: 'new', 'popular' or 'upcoming' (lib/movies.js). */
-function handleMovieRow(kind, catalogData, config) {
-  const films = catalogData.filter(anime => isMovieType(anime) && !shouldExcludeFromCatalog(anime) && !shouldExcludeByUserPrefs(anime, config));
-  if (kind === 'new') return newMovies(films);
-  if (kind === 'popular') return popularMovies(films);
-  return upcomingMovies(films);
+// ===== THE ADDON'S OWN ROWS (from AniList, lib/rows.js) =====
+
+/**
+ * The rows file the weekly job built from AniList, or null when it has not
+ * been uploaded (the stock catalog then answers the rows it can).
+ */
+async function loadRows() {
+  const data = await kvCacheGet(`rows:${CACHE_BUSTER}`);
+  if (!Array.isArray(data?.series) || !Array.isArray(data?.films)) return null;
+  if (!data.byId) {
+    Object.defineProperty(data, 'byId', {
+      value: new Map([...data.series, ...data.films].map(e => [e.id, e])),
+      enumerable: false,
+    });
+  }
+  return data;
+}
+
+/**
+ * The entries of one of the addon's own rows, in order, or null when `id`
+ * is not one of them. `showTitle`: the row ranks whole shows, so a card is
+ * named after the show rather than the season that ranked.
+ */
+function pickOwnRow(id, option, rows, config) {
+  const origins = config.contentOrigins && config.contentOrigins.length ? config.contentOrigins.map(o => o.toUpperCase()) : null;
+  const fromWantedCountry = e => !origins || origins.includes((e.country || 'JP').toUpperCase());
+  const longEnough = e => !(config.minRuntime > 0) || !e.min || e.min >= config.minRuntime;
+  const series = rows.series.filter(e => fromWantedCountry(e) && longEnough(e));
+  const films = rows.films.filter(fromWantedCountry);
+  const choice = parseGenreFilter(option) || '';
+
+  switch (id) {
+    case 'anime-trending': return { entries: trendingSeries(series), showTitle: true };
+    case 'anime-popular': return { entries: popularSeries(series, choice), showTitle: true };
+    case 'anime-top-rated': return { entries: topRatedSeries(series, choice), showTitle: true };
+    case 'anime-season-releases': return { entries: seasonSeries(series, choice) };
+    case 'anime-airing': {
+      let airing = airingSeries(series, choice);
+      // "Exclude long-running": shows hundreds of episodes in, or years old.
+      if (config.excludeLongRunning) {
+        const oldest = new Date().getUTCFullYear() - 3;
+        airing = airing.filter(e => !((e.next || 0) > 150 || (e.year && e.year < oldest)));
+      }
+      return { entries: airing };
+    }
+    case 'anime-movies':
+      // An app that still has the old filter list may send these two.
+      if (/^upcoming$/i.test(choice)) return { entries: upcomingFilms(films) };
+      if (/^new releases$/i.test(choice)) return { entries: newFilms(films) };
+      return { entries: topRatedFilms(films, choice) };
+    case 'anime-movies-new': return { entries: newFilms(films) };
+    case 'anime-movies-popular': return { entries: popularFilms(films) };
+    case 'anime-movies-upcoming': return { entries: upcomingFilms(films) };
+    default: return null;
+  }
+}
+
+/** Titles in the rows file that match a search, as cards, best first. */
+function searchOwnRows(rows, query, targetType) {
+  const q = normalizeTitle(query);
+  if (q.length < 2) return [];
+  const words = q.split(' ');
+  const pool = targetType === 'movie' ? rows.films : targetType === 'series' ? rows.series : [...rows.series, ...rows.films];
+  const scored = [];
+  for (const entry of pool) {
+    let score = scoreTitle(normalizeTitle(entry.title), q, words);
+    for (const other of entry.alt || []) {
+      const s = scoreTitle(normalizeTitle(other), q, words) - 40;
+      if (s > score) score = s;
+    }
+    if (score > 0) scored.push({ entry, score: score + entry.pop / 1e6 });
+  }
+  scored.sort((a, b) => b.score - a.score);
+  return rowMetas(scored.map(x => x.entry), { byId: rows.byId });
 }
 
 /**
@@ -3502,7 +3575,7 @@ function pictureResponse(name, base64) {
   });
 }
 
-function getManifest(filterOptions, showCounts = true, catalogData = null, selectedCatalogs = ['top', 'season', 'airing', 'movies'], config = {}, origin = '') {
+function getManifest(filterOptions, showCounts = true, catalogData = null, selectedCatalogs = ['top', 'season', 'airing', 'movies'], config = {}, origin = '', rows = null) {
   // Safely filter genre options - handle non-string items gracefully
   let genreOptions = [];
   if (showCounts && filterOptions.genres?.withCounts) {
@@ -3516,7 +3589,7 @@ function getManifest(filterOptions, showCounts = true, catalogData = null, selec
   // Generate dynamic season options based on current date
   // Shows: Current season + past seasons, with "Upcoming" for all future seasons
   const currentSeason = getCurrentSeason();
-  const seasonOptions = generateSeasonOptions(filterOptions, currentSeason, showCounts, catalogData);
+  let seasonOptions = generateSeasonOptions(filterOptions, currentSeason, showCounts, catalogData);
   
   // Recalculate weekday counts if excludeLongRunning is enabled
   let weekdayOptions;
@@ -3564,8 +3637,36 @@ function getManifest(filterOptions, showCounts = true, catalogData = null, selec
     ];
   }
 
+  // With the rows file from AniList, the filters offered are the ones it can
+  // answer: its own genres and the seasons it holds.
+  let popularOptions = genreOptions;
+  if (rows) {
+    genreOptions = genreOptionsFor(rows.series, showCounts);
+    popularOptions = genreOptions;
+    seasonOptions = seasonOptionsFor(rows.series, new Date(), showCounts);
+    weekdayOptions = [AIRING_SOONEST, ...genreOptionsFor(rows.series.filter(e => e.status === 'RELEASING'), showCounts)];
+    movieOptions = genreOptionsFor(rows.films, showCounts);
+  }
+
   // Build catalog list, filtering out hidden catalogs
   const allCatalogs = [
+    {
+      id: 'anime-trending',
+      type: 'anime',
+      name: 'Trending Now',
+      key: 'trending',
+      extra: [{ name: 'skip', isRequired: false }]
+    },
+    {
+      id: 'anime-popular',
+      type: 'anime',
+      name: 'Most Popular',
+      key: 'popular',
+      extra: [
+        { name: 'genre', options: popularOptions, isRequired: false },
+        { name: 'skip', isRequired: false }
+      ]
+    },
     {
       id: 'anime-top-rated',
       type: 'anime',
@@ -4508,7 +4609,7 @@ export default {
         }, { status: 503 });
       }
       // Manifest cached for 24 hours - rarely changes
-      return jsonResponse(getManifest(data.filterOptions, config.showCounts, data.catalog, config.selectedCatalogs, config, url.origin), {
+      return jsonResponse(getManifest(data.filterOptions, config.showCounts, data.catalog, config.selectedCatalogs, config, url.origin, await loadRows()), {
         maxAge: MANIFEST_CACHE_TTL,
         staleWhileRevalidate: 3600
       });
@@ -4599,6 +4700,22 @@ export default {
         const skip = parseInt(extra.skip) || 0;
         const paginated = results.slice(skip, skip + PAGE_SIZE);
         let metas = paginated.map(formatAnimeMeta);
+
+        // The rows file knows this season's shows and this year's films
+        // before the stock catalog does: add what it has that is missing.
+        if (skip === 0) {
+          const searchRows = await loadRows();
+          if (searchRows) {
+            // The same show can sit in the stock catalog under another id
+            // (mal-…), so compare titles as well as ids.
+            const have = new Set(metas.map(m => m.id));
+            const haveTitles = new Set(metas.map(m => normalizeTitle(m.name)));
+            const extraMetas = searchOwnRows(searchRows, extra.search, targetType)
+              .filter(m => !have.has(m.id) && !haveTitles.has(normalizeTitle(m.name)))
+              .slice(0, 20);
+            metas = metas.concat(extraMetas);
+          }
+        }
         
         // Apply RPDB rating posters if user has API key
         if (config.rpdbApiKey) {
@@ -4614,6 +4731,19 @@ export default {
         return jsonResponse({ metas: [] }, { maxAge: 60 });
       }
       
+      // The addon's own rows, from AniList. The stock catalog below only
+      // answers when the rows file has not been uploaded.
+      const ownRows = await loadRows();
+      const ownRow = ownRows ? pickOwnRow(id, extra.genre, ownRows, config) : null;
+      if (ownRow) {
+        const skipOwn = parseInt(extra.skip) || 0;
+        let ownMetas = rowMetas(ownRow.entries, { byId: ownRows.byId, showTitle: !!ownRow.showTitle })
+          .slice(skipOwn, skipOwn + PAGE_SIZE);
+        if (config.rpdbApiKey) ownMetas = ownMetas.map(meta => applyRpdbPoster(meta, config.rpdbApiKey));
+        // An hour: these rows say things like "episode 9 in 2 days".
+        return jsonResponse({ metas: ownMetas }, { maxAge: 3600, staleWhileRevalidate: 600 });
+      }
+
       let catalogResult;
       switch (id) {
         case 'anime-top-rated':
@@ -4627,15 +4757,6 @@ export default {
           break;
         case 'anime-movies':
           catalogResult = handleMovies(catalog, extra.genre, config);
-          break;
-        case 'anime-movies-new':
-          catalogResult = handleMovieRow('new', catalog, config);
-          break;
-        case 'anime-movies-popular':
-          catalogResult = handleMovieRow('popular', catalog, config);
-          break;
-        case 'anime-movies-upcoming':
-          catalogResult = handleMovieRow('upcoming', catalog, config);
           break;
         default:
           // Handle user list catalogs (AniList and MAL)
@@ -4708,7 +4829,14 @@ export default {
       }
       try {
         const metaConfig = parseConfig(configStr);
-        const result = await handleMeta(type, id, getCatalog, () => readLists(env, metaConfig.userId));
+        // A page can be built from the user's own lists or, for a card from
+        // one of the addon's rows, from the rows file.
+        const pageSources = async () => {
+          const [mine, own] = await Promise.all([readLists(env, metaConfig.userId), loadRows()]);
+          if (!own) return mine;
+          return { lists: [...(mine?.lists || []), { entries: own.series }, { entries: own.films }] };
+        };
+        const result = await handleMeta(type, id, getCatalog, pageSources);
         if (result.transient) return jsonResponse({ meta: null }, { status: 404 });
         // Meta cached for 1 hour - episode lists don't change often
         return jsonResponse(result, { maxAge: META_HTTP_CACHE, staleWhileRevalidate: 600 });

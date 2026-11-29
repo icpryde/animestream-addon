@@ -23,7 +23,7 @@ import { readDispatch } from '../lib/db.js';
 import { tokenExpiry, loginNotice, NOTICE_ID } from '../lib/notice.js';
 import { queueAdjustment, readAdjustments, planSetProgress } from '../lib/adjust.js';
 import { NEW_EPISODES, describeLists, watchingEntries } from '../lib/lists.js';
-import { franchiseKey, newMovies, popularMovies, topRatedMovies, upcomingMovies } from '../lib/movies.js';
+import * as Rows from '../lib/rows.js';
 import { readLists, metasForCatalog } from '../lib/lists.js';
 
 const tv = (id, episodes, title, sequel, extra = {}) => ({
@@ -557,41 +557,94 @@ await test('the New Episodes row holds only watched shows with an aired episode 
   assert.deepEqual(watchingEntries(record).map(w => w.id).sort((a, b) => a - b), [21, 110277, 140960, 154587]);
 });
 
-console.log('\nfilm rows');
+console.log('\nthe addon\'s own rows');
 
-await test('film rows: new first, one per franchise, shorts and unreleased left out', async () => {
-  const film = (name, year, extra = {}) => ({ name, year, season: 'summer', status: 'FINISHED', rating: 8, popularity: 50000, runtime: '100 min', ...extra });
+await test('film rows: newest first, one per franchise, shorts and unreleased left out', async () => {
+  const film = (id, title, date, extra = {}) => ({ id, title, format: 'MOVIE', date, year: Number(date.slice(0, 4)), status: 'FINISHED', score: 80, pop: 50000, min: 100, genres: ['Action'], ...extra });
   const films = [
-    film('Demon Slayer: Kimetsu no Yaiba - Mt. Natagumo Arc', 2020, { rating: 8.7, popularity: 90000 }),
-    film('Demon Slayer -Kimetsu no Yaiba- The Movie: Mugen Train', 2020, { rating: 8.6, popularity: 230000 }),
-    film('Demon Slayer: Kimetsu no Yaiba - Infinity Castle', 2025, { rating: 8.8, popularity: 80000 }),
-    film('Your Name.', 2016, { rating: 8.3, popularity: 410000 }),
-    film('A fine film few have seen', 2019, { rating: 9.5, popularity: 200 }),
-    film('A short', 2025, { runtime: '25 min', rating: 9, popularity: 150000 }),
-    film('Winter release', 2026, { season: 'winter', popularity: 1000 }),
-    film('Fall release', 2025, { season: 'fall', popularity: 1000 }),
-    film('Next year', 2027, { status: 'UPCOMING' }),
-    film('Stuck since 2014', 2014, { status: 'ONGOING' }),
+    film(1, 'Demon Slayer: Kimetsu no Yaiba - Mt. Natagumo Arc', '2020-06-01', { score: 87, pop: 90000 }),
+    film(2, 'Demon Slayer -Kimetsu no Yaiba- The Movie: Mugen Train', '2020-10-16', { score: 86, pop: 230000 }),
+    film(3, 'Demon Slayer: Kimetsu no Yaiba - Infinity Castle', '2025-09-12', { score: 88, pop: 80000 }),
+    film(4, 'Your Name.', '2016-08-26', { score: 83, pop: 410000, genres: ['Romance'] }),
+    film(5, 'A fine film few have seen', '2019-01-01', { score: 95, pop: 200 }),
+    film(6, 'A short', '2026-05-01', { min: 25, score: 90, pop: 150000 }),
+    film(7, 'Out last week', '2026-11-20', { pop: 1000 }),
+    film(8, 'Out last month', '2026-10-16', { pop: 9000 }),
+    film(9, 'Next month', '2026-12-11', { status: 'NOT_YET_RELEASED' }),
+    film(10, 'Some time next year', '2027-01-01', { status: 'NOT_YET_RELEASED', date: null, year: 2027 }),
+    film(11, 'Early next year', '2027-02-01', { status: 'NOT_YET_RELEASED' }),
   ];
   const now = new Date(Date.UTC(2026, 10, 29));
+  const names = list => list.map(f => f.title);
 
-  assert.equal(franchiseKey('Demon Slayer -Kimetsu no Yaiba- The Movie: Mugen Train'), 'demon slayer');
-  assert.equal(franchiseKey('One Piece Film: Red'), franchiseKey('One Piece: Stampede'));
-  assert.equal(franchiseKey('Re:ZERO -Starting Life in Another World- Memory Snow'), 're zero');
+  assert.equal(Rows.franchiseKey('Demon Slayer -Kimetsu no Yaiba- The Movie: Mugen Train'), 'demon slayer');
+  assert.equal(Rows.franchiseKey('One Piece Film: Red'), Rows.franchiseKey('One Piece: Stampede'));
+  assert.equal(Rows.franchiseKey('Re:ZERO -Starting Life in Another World- Memory Snow'), 're zero');
 
-  assert.deepEqual(newMovies(films, now).map(f => f.name),
-    ['Winter release', 'Fall release', 'Demon Slayer: Kimetsu no Yaiba - Infinity Castle'], 'this year and last, newest first, no shorts');
+  assert.deepEqual(names(Rows.newFilms(films, now)),
+    ['Out last week', 'Out last month', 'Demon Slayer: Kimetsu no Yaiba - Infinity Castle'], 'by release day, no shorts, nothing old');
 
-  const popular = popularMovies(films).map(f => f.name);
+  const popular = names(Rows.popularFilms(films));
   assert.deepEqual(popular.slice(0, 2), ['Your Name.', 'Demon Slayer -Kimetsu no Yaiba- The Movie: Mugen Train']);
   assert.equal(popular.filter(n => n.startsWith('Demon Slayer')).length, 1, 'a franchise appears once');
-  assert.ok(!popular.includes('A short') && !popular.includes('Next year'));
+  assert.ok(!popular.includes('A short') && !popular.includes('Next month'));
 
-  const top = topRatedMovies(films).map(f => f.name);
-  assert.equal(top[0], 'Demon Slayer: Kimetsu no Yaiba - Infinity Castle', 'the best-rated film of the franchise stands for it');
+  const top = names(Rows.topRatedFilms(films));
+  assert.equal(top[0], 'Demon Slayer: Kimetsu no Yaiba - Infinity Castle', 'the best-rated film of a franchise stands for it');
   assert.ok(!top.includes('A fine film few have seen'), 'a rating from a handful of people does not rank');
+  assert.deepEqual(names(Rows.topRatedFilms(films, 'Romance (1)')), ['Your Name.'], 'a genre filter, as the app sends it back');
 
-  assert.deepEqual(upcomingMovies(films, now).map(f => f.name), ['Next year']);
+  assert.deepEqual(names(Rows.upcomingFilms(films, now)), ['Next month', 'Early next year', 'Some time next year'], 'a film with a day comes before one with only a year');
+});
+
+await test('series rows: this season, what is airing, and rated shows people have seen', async () => {
+  const show = (id, title, extra = {}) => ({ id, title, format: 'TV', status: 'FINISHED', score: 80, pop: 50000, trending: 0, min: 24, episodes: 12, genres: ['Action'], season: 'FALL', seasonYear: 2026, year: 2026, ...extra });
+  const now = new Date(Date.UTC(2026, 10, 29));
+  const soon = Math.floor(now.getTime() / 1000);
+  const series = [
+    show(1, 'Airing, popular', { status: 'RELEASING', pop: 90000, trending: 500, next: 9, nextAt: soon + 5 * 86400 }),
+    show(2, 'Airing, next episode today', { status: 'RELEASING', pop: 30000, trending: 900, next: 9, nextAt: soon + 3600 }),
+    show(3, 'Last season, loved', { season: 'SUMMER', score: 91, pop: 200000 }),
+    show(4, 'Loved by a few', { season: 'SUMMER', score: 97, pop: 800 }),
+    show(5, 'Next season', { status: 'NOT_YET_RELEASED', season: 'WINTER', seasonYear: 2027, year: 2027 }),
+    show(6, 'A daily short', { status: 'RELEASING', min: 3, pop: 5000, trending: 50, next: 300, nextAt: soon + 60 }),
+    show(7, 'Comedy this season', { genres: ['Comedy'], pop: 60000 }),
+  ];
+  const names = list => list.map(e => e.title);
+
+  assert.deepEqual(Rows.seasonOf(now), { season: 'FALL', year: 2026 });
+  assert.equal(Rows.seasonLabel(Rows.shiftSeason(Rows.seasonOf(now), 1)), '2027 - Winter');
+
+  assert.deepEqual(names(Rows.seasonSeries(series, null, now)), ['Airing, popular', 'Comedy this season', 'Airing, next episode today', 'A daily short']);
+  assert.deepEqual(names(Rows.seasonSeries(series, 'Upcoming (1)', now)), ['Next season']);
+  assert.deepEqual(names(Rows.seasonSeries(series, '2026 - Summer (2)', now)), ['Last season, loved', 'Loved by a few']);
+
+  assert.deepEqual(names(Rows.airingSeries(series, null, now)), ['Airing, popular', 'Airing, next episode today', 'A daily short']);
+  assert.deepEqual(names(Rows.airingSeries(series, Rows.AIRING_SOONEST, now)), ['Airing, next episode today', 'Airing, popular'], 'soonest first, without the daily shorts');
+
+  assert.deepEqual(names(Rows.topRatedSeries(series)).slice(0, 1), ['Last season, loved']);
+  assert.ok(!names(Rows.topRatedSeries(series)).includes('Loved by a few'));
+  assert.deepEqual(names(Rows.topRatedSeries(series, 'Comedy')), ['Comedy this season']);
+  assert.deepEqual(names(Rows.trendingSeries(series)), ['Airing, next episode today', 'Airing, popular']);
+});
+
+await test('cards: seasons of one show share a card, named after the show in ranked rows', async () => {
+  const e = (id, title, extra = {}) => ({ id, title, format: 'TV', status: 'FINISHED', score: 85, pop: 100000, episodes: 12, genres: [], image: 'https://img/' + id, ...extra });
+  const first = e(140960, 'SPY x FAMILY');
+  const second = e(142838, 'SPY x FAMILY Cour 2', { episodes: 13 });
+  const byId = new Map([[first.id, first], [second.id, second]]);
+
+  const ranked = Rows.rowMetas([second, first], { byId, showTitle: true });
+  assert.equal(ranked.length, 1, 'both open tt13706018');
+  assert.equal(ranked[0].id, 'tt13706018');
+  assert.equal(ranked[0].name, 'SPY x FAMILY', 'a ranked row names the show, not the cour that ranked');
+
+  const seasonal = Rows.rowMetas([second], { byId });
+  assert.equal(seasonal[0].name, 'SPY x FAMILY Cour 2', 'a season row names the season');
+  assert.match(seasonal[0].description, /Starts at S1 E13/);
+
+  const unknown = Rows.rowMetas([e(999999901, 'Too new for the id map')], { byId });
+  assert.equal(unknown[0].id, 'anilist:999999901', 'a show the id map does not know yet still gets a card');
 });
 
 console.log('\nlogin reminder');
