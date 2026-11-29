@@ -12,6 +12,7 @@
 import { AniListError, fetchViewer, fetchListCollection } from './anilist.js';
 import { slimLists, hashLists } from './lists.js';
 import { decidePlay } from './tracker.js';
+import { decideAdjustment } from './adjust.js';
 
 /**
  * Run one pass.
@@ -33,7 +34,7 @@ export async function runSync({ addonUrl, secret, fetchImpl = fetch, log = () =>
   const work = await workRes.json();
 
   const accounts = new Map((work.accounts || []).map(a => [a.key, a]));
-  const report = { accounts: [], plays: [] };
+  const report = { accounts: [], plays: [], adjustments: [] };
   const summary = { plays: 0, updated: 0, retrying: 0, listsFetched: 0, listsChanged: 0, problems: [], waitMs: null };
   // Measured on the worker's clock, so this machine's clock does not matter.
   if (work.nextDueAt != null) summary.waitMs = Math.max(0, work.nextDueAt - work.now);
@@ -56,6 +57,25 @@ export async function runSync({ addonUrl, secret, fetchImpl = fetch, log = () =>
       log(`${play.videoId}: ${outcome.event.title} -> episode ${outcome.event.episode}${outcome.event.total ? '/' + outcome.event.total : ''} (${outcome.event.status})`);
     } else if (outcome.event) {
       log(`${play.videoId}: ${outcome.event.result} (${outcome.event.reason})`);
+    }
+  }
+
+  // Counts set by hand on the settings page, after the plays: a press made
+  // to correct a play has to be the last word.
+  for (const adjustment of work.adjustments || []) {
+    const account = accounts.get(adjustment.installKey);
+    const outcome = await decideAdjustment(adjustment, account?.token || null);
+    report.adjustments.push({ adjustment, outcome });
+    summary.plays++;
+    if (!outcome.done) {
+      summary.retrying++;
+      log(`by hand: AniList not reachable (${outcome.error}), will retry`);
+    } else if (outcome.event?.result === 'set') {
+      summary.updated++;
+      touched.add(adjustment.installKey);
+      log(`by hand: ${outcome.event.title} -> episode ${outcome.event.episode}${outcome.event.total ? '/' + outcome.event.total : ''} (${outcome.event.status})`);
+    } else if (outcome.event) {
+      log(`by hand: ${outcome.event.result} (${outcome.event.reason})`);
     }
   }
 
@@ -93,7 +113,7 @@ export async function runSync({ addonUrl, secret, fetchImpl = fetch, log = () =>
     report.accounts.push(entry);
   }
 
-  if (report.accounts.length > 0 || report.plays.length > 0) {
+  if (report.accounts.length > 0 || report.plays.length > 0 || report.adjustments.length > 0) {
     const res = await fetchImpl(base + '/api/sync/report', { method: 'POST', headers, body: JSON.stringify(report) });
     if (!res.ok) throw new Error(`The addon answered ${res.status} to the sync report`);
   }

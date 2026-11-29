@@ -42,6 +42,17 @@ const SCHEMA = [
      id INTEGER PRIMARY KEY CHECK (id = 1),
      last_seen INTEGER NOT NULL
    )`,
+  // Progress set by hand on the settings page, waiting to be written (lib/adjust.js).
+  `CREATE TABLE IF NOT EXISTS adjustments (
+     install_key TEXT NOT NULL,
+     media_id INTEGER NOT NULL,
+     target INTEGER NOT NULL,
+     at INTEGER NOT NULL,
+     due_at INTEGER NOT NULL,
+     tries INTEGER NOT NULL DEFAULT 0,
+     last_error TEXT,
+     PRIMARY KEY (install_key, media_id)
+   )`,
   // The last time the worker asked the sync job's host to run it (lib/dispatch.js).
   `CREATE TABLE IF NOT EXISTS dispatch (
      id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -78,6 +89,7 @@ export async function removeAccount(env, installKey) {
   await db.batch([
     db.prepare('DELETE FROM accounts WHERE install_key = ?').bind(installKey),
     db.prepare('DELETE FROM plays WHERE install_key = ?').bind(installKey),
+    db.prepare('DELETE FROM adjustments WHERE install_key = ?').bind(installKey),
     db.prepare('DELETE FROM history WHERE install_key = ?').bind(installKey),
   ]);
 }

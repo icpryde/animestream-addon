@@ -50,6 +50,8 @@ const CACHE_BUSTER = 'v17';
 // Dropped: slug, cast, ageRating, popularity, synonyms, _matchSource,
 // _mergedSeasons, anidb_id, broadcastTime. Descriptions truncated to 500
 // chars (formatAnimeMeta truncates to 200 anyway).
+// Added: alt, the other titles a show is known by (romaji, Japanese, short
+// names), already normalised for searchDatabase.
 const SLIM_FIELDS = [
   'id', 'imdb_id', 'mal_id', 'kitsu_id', 'anilist_id', 'type', 'name',
   'description', 'year', 'season', 'status', 'rating', 'poster',
@@ -107,10 +109,44 @@ function loadCatalog() {
   return data.catalog || data;
 }
 
+// The same normalising as normalizeTitle in worker-github.js. Keep the two
+// in step: search compares what this writes with what that makes of a query.
+function normalizeTitle(text) {
+  return String(text || '')
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
+}
+
+// Titles in scripts people here search in: Latin (English, romaji and the
+// other European titles), Japanese, Chinese and Korean. Cyrillic, Arabic,
+// Hebrew, Thai and the rest are left out to keep the index small.
+const SEARCHABLE = /^[\p{Script=Latin}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{N}\u30fc ]+$/u;
+const MAX_ALT_TITLES = 40;
+
+/** Other titles for one show: its slug (usually the romaji) and its synonyms. */
+function altTitles(a) {
+  const seen = new Set([normalizeTitle(a.name)]);
+  const out = [];
+  const candidates = [a.slug ? String(a.slug).replace(/-/g, ' ') : null, ...(Array.isArray(a.synonyms) ? a.synonyms : [])];
+  for (const raw of candidates) {
+    const title = normalizeTitle(raw);
+    if (title.length < 2 || title.length > 80 || seen.has(title) || !SEARCHABLE.test(title)) continue;
+    seen.add(title);
+    out.push(title);
+    if (out.length >= MAX_ALT_TITLES) break;
+  }
+  return out;
+}
+
 function slimEntry(a) {
   const e = {};
   for (const k of SLIM_FIELDS) if (k in a) e[k] = a[k];
   if (e.description) e.description = e.description.slice(0, SLIM_DESC_LEN);
+  const alt = altTitles(a);
+  if (alt.length) e.alt = alt;
   return e;
 }
 

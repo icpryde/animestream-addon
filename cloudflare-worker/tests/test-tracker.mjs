@@ -21,6 +21,8 @@ import { runSync, runUntilIdle } from '../lib/agent.js';
 import { requestSyncRun } from '../lib/dispatch.js';
 import { readDispatch } from '../lib/db.js';
 import { tokenExpiry, loginNotice, NOTICE_ID } from '../lib/notice.js';
+import { queueAdjustment, readAdjustments, planSetProgress } from '../lib/adjust.js';
+import { NEW_EPISODES, describeLists, watchingEntries } from '../lib/lists.js';
 import { readLists, metasForCatalog } from '../lib/lists.js';
 
 const tv = (id, episodes, title, sequel, extra = {}) => ({
@@ -231,9 +233,15 @@ await test('past the end of an entry: Attack on Titan S4E30 follows the sequel l
   assert.equal(entryOf(user, 131681), undefined);
 });
 
-await test('a movie by its own IMDb id is completed in one step', async () => {
+await test('a film is completed in one step, but only 20 minutes after it starts', async () => {
   const { key, user } = await install();
-  await play(key, 'tt0347149', 'movie'); await sync();
+  await play(key, 'tt0347149', 'movie');   // waiting time for episodes: none
+  const queued = (await readQueue(env, key))[0];
+  assert.ok(queued.dueAt - queued.at >= 20 * 60000, 'a film waits even when episodes do not');
+  await sync();
+  assert.equal(entryOf(user, 431), undefined, 'nothing is written before then');
+
+  await makeDue(key); await sync();
   assert.equal(entryOf(user, 431)?.status, 'COMPLETED');
 });
 
@@ -468,6 +476,84 @@ await test('the worker asks GitHub to start the job, once, and remembers how it 
   const refused = await requestSyncRun(gh, { minGapMs: 0, fetchImpl: github(401) });
   assert.equal(refused.sent, false);
   assert.equal((await readDispatch(env)).status, 'GitHub answered 401', 'an expired token is visible, not silent');
+});
+
+console.log('\nby hand, and the New Episodes row');
+
+await test('a count set by hand is written, can go down, and completes or reopens a show', async () => {
+  const { key, user } = await install();
+  anilist.entries.set(`${user}:140960`, { status: 'CURRENT', progress: 5, updatedAt: 1 });
+  const set = async target => { await queueAdjustment(env, key, 140960, target); return sync(); };
+
+  await set(6);
+  assert.equal(entryOf(user, 140960).progress, 6);
+  assert.equal((await readHistory(env, key))[0].result, 'set');
+
+  await set(4);
+  assert.equal(entryOf(user, 140960).progress, 4, 'unlike a play, a press can lower the count');
+  assert.equal(entryOf(user, 140960).status, 'CURRENT');
+
+  await set(12);
+  assert.equal(entryOf(user, 140960).status, 'COMPLETED', 'reaching the last episode completes it');
+
+  await set(11);
+  assert.equal(entryOf(user, 140960).status, 'CURRENT', 'coming back down reopens it');
+  assert.equal(entryOf(user, 140960).progress, 11);
+  assert.equal((await readAdjustments(env, key)).length, 0, 'nothing is left waiting');
+});
+
+await test('two presses for one show leave only the newer; a press never goes past the last episode', async () => {
+  const { key, user } = await install();
+  anilist.entries.set(`${user}:140960`, { status: 'CURRENT', progress: 2, updatedAt: 1 });
+  await queueAdjustment(env, key, 140960, 3);
+  await queueAdjustment(env, key, 140960, 4);
+  assert.equal((await readAdjustments(env, key)).length, 1);
+  await sync();
+  assert.equal(entryOf(user, 140960).progress, 4);
+
+  const media = { id: 1, episodes: 12, title: { english: 'Show' }, mediaListEntry: { progress: 11, status: 'CURRENT' } };
+  assert.equal(planSetProgress(media, 99).variables.progress, 12);
+  assert.equal(planSetProgress(media, 11).action, 'skip');
+  assert.equal(planSetProgress({ ...media, mediaListEntry: { progress: 3, status: 'PAUSED' } }, 4).variables.status, 'PAUSED', 'a paused show stays paused');
+});
+
+await test('AniList unreachable: a count set by hand waits and is written by a later pass', async () => {
+  const { key, user } = await install();
+  anilist.entries.set(`${user}:140960`, { status: 'CURRENT', progress: 1, updatedAt: 1 });
+  await queueAdjustment(env, key, 140960, 2);
+  anilist.rateLimited = 50;
+  await sync();
+  anilist.rateLimited = 0;
+  assert.equal(entryOf(user, 140960).progress, 1);
+  const waiting = await readAdjustments(env, key);
+  assert.equal(waiting.length, 1);
+  assert.equal(waiting[0].tries, 1);
+
+  const db = await database(env);
+  await db.prepare('UPDATE adjustments SET due_at = ? WHERE install_key = ?').bind(Date.now() - 1000, key).run();
+  await sync();
+  assert.equal(entryOf(user, 140960).progress, 2);
+  assert.equal((await readAdjustments(env, key)).length, 0);
+});
+
+await test('the New Episodes row holds only watched shows with an aired episode unseen', async () => {
+  const item = (id, title, extra) => ({ id, title, format: 'TV', genres: [], updatedAt: id, status: 'CURRENT', progress: 0, episodes: 12, airing: false, next: null, ...extra });
+  const record = { lists: [
+    { name: 'Watching', status: 'CURRENT', custom: false, entries: [
+      // Four different shows: two parts of one show would share a row.
+      item(140960, 'Behind on a finished show', { progress: 5 }),
+      item(21, 'Caught up on a running show', { progress: 3, airing: true, next: 4, episodes: null }),
+      item(154587, 'Behind on a running show', { progress: 1, airing: true, next: 4, episodes: 28 }),
+      item(110277, 'Running, next episode unknown', { progress: 2, airing: true, next: null, episodes: null }),
+    ] },
+    { name: 'Planning', status: 'PLANNING', custom: false, entries: [item(431, 'Not started', { status: 'PLANNING', format: 'MOVIE' })] },
+  ] };
+  const names = metasForCatalog(record, 'New_Episodes').map(m => m.name).sort();
+  assert.deepEqual(names, ['Behind on a finished show', 'Behind on a running show']);
+  const offered = describeLists(record).map(l => l.name);
+  assert.deepEqual(offered.slice(0, 2), ['Watching', NEW_EPISODES]);
+  assert.equal(describeLists(record).find(l => l.name === NEW_EPISODES).count, 2);
+  assert.deepEqual(watchingEntries(record).map(w => w.id).sort((a, b) => a - b), [21, 110277, 140960, 154587]);
 });
 
 console.log('\nlogin reminder');

@@ -35,6 +35,10 @@ const STANDARD_NAMES = {
   REPEATING: 'Rewatching',
 };
 
+// A row that is not an AniList list: the shows being watched that have an
+// episode out which has not been seen yet.
+export const NEW_EPISODES = 'New Episodes';
+
 const listKey = installKey => 'lists:' + installKey;
 const normalizeName = name => String(name || '').toLowerCase().replace(/[\s_]+/g, ' ').trim();
 
@@ -131,10 +135,40 @@ export async function patchStoredEntry(env, installKey, mediaId, { progress, sta
   } catch { /* the next refresh will catch up */ }
 }
 
+/**
+ * How many episodes of an entry have aired: everything for a finished show,
+ * one less than the next to air for a running one, unknown (null) otherwise.
+ */
+function airedCount(entry) {
+  if (entry.next) return entry.next - 1;
+  if (!entry.airing) return entry.episodes || null;
+  return null;
+}
+
+/** Being watched (or rewatched), with an aired episode still unseen. */
+function hasNewEpisode(entry) {
+  if (entry.status !== 'CURRENT' && entry.status !== 'REPEATING') return false;
+  const aired = airedCount(entry);
+  return aired != null && (entry.progress || 0) < aired;
+}
+
 /** Entries of the lists a catalog name refers to. */
 export function entriesForCatalog(record, catalogName) {
   if (!record?.lists) return [];
   const wanted = normalizeName(catalogName);
+
+  if (wanted === normalizeName(NEW_EPISODES)) {
+    const seen = new Set();
+    const entries = [];
+    for (const list of record.lists) {
+      for (const entry of list.entries) {
+        if (seen.has(entry.id) || !hasNewEpisode(entry)) continue;
+        seen.add(entry.id);
+        entries.push(entry);
+      }
+    }
+    return entries.sort((a, b) => b.updatedAt - a.updatedAt);
+  }
 
   // An exact list name wins ("Completed TV", a custom list called "Watching").
   let lists = record.lists.filter(l => normalizeName(l.name) === wanted);
@@ -255,6 +289,10 @@ export function describeLists(record) {
   }
   for (const [status, name] of Object.entries(STANDARD_NAMES)) {
     if (byStatus.get(status) > 0) out.push({ name, count: byStatus.get(status) });
+    // Offered right after Watching, even when it is empty at the moment.
+    if (status === 'CURRENT' && byStatus.get(status) > 0) {
+      out.push({ name: NEW_EPISODES, count: entriesForCatalog(record, NEW_EPISODES).length });
+    }
   }
   for (const list of record.lists) {
     if (list.entries.length === 0) continue;
@@ -262,4 +300,22 @@ export function describeLists(record) {
     out.push({ name: list.name, count: list.entries.length });
   }
   return out;
+}
+
+/** The shows being watched or rewatched, newest first, for the settings page. */
+export function watchingEntries(record, limit = 60) {
+  if (!record?.lists) return [];
+  const seen = new Set();
+  const out = [];
+  for (const list of record.lists) {
+    for (const entry of list.entries) {
+      if (seen.has(entry.id) || (entry.status !== 'CURRENT' && entry.status !== 'REPEATING')) continue;
+      seen.add(entry.id);
+      out.push(entry);
+    }
+  }
+  return out
+    .sort((a, b) => b.updatedAt - a.updatedAt)
+    .slice(0, limit)
+    .map(e => ({ id: e.id, title: e.title, progress: e.progress || 0, episodes: e.episodes || null }));
 }

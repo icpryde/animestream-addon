@@ -10,7 +10,8 @@
  */
 
 import { mapInfo, resolveVideo } from './lib/idmap.js';
-import { readLists, deleteLists, metasForCatalog, describeLists } from './lib/lists.js';
+import { readLists, deleteLists, metasForCatalog, describeLists, watchingEntries } from './lib/lists.js';
+import { queueAdjustment, readAdjustments } from './lib/adjust.js';
 import { recordPlay, readQueue } from './lib/tracker.js';
 import { buildFallbackMeta, parseMetaId } from './lib/meta.js';
 import { addAccount, removeAccount, getAccount, wantRefresh, noteListsRequested, readHistory, agentLastSeen, readDispatch } from './lib/db.js';
@@ -26,7 +27,7 @@ const CACHE_TTL = 21600; // 6 hours cache for GitHub data (catalog is static, ra
 const CACHE_BUSTER = 'v17'; // Change this to bust cache after catalog updates (also names the KV catalog keys)
 // Folded into edge-cached responses only. Bump when a deploy changes what a
 // cached response says (manifest name, ids, page layout) without new data.
-const RESPONSE_CACHE_VERSION = 'r4';
+const RESPONSE_CACHE_VERSION = 'r5';
 // Part of the icon's address, so apps and browsers fetch a redrawn icon at once.
 const LOGO_VERSION = '2';
 const MANIFEST_CACHE_TTL = 3600; // 1 hour: a renamed or re-versioned addon shows up the same day
@@ -976,13 +977,16 @@ const CONFIGURE_HTML = `<!doctype html>
                 <option value="15">15 minutes after it starts</option>
                 <option value="20">20 minutes after it starts</option>
               </select>
-              <div class="help">Waiting a few minutes means an episode opened by mistake is not counted: opening a different episode of the same show in that time replaces it.</div>
+              <div class="help">Waiting a few minutes means an episode opened by mistake is not counted: opening a different episode of the same show in that time replaces it. A film always waits at least 20 minutes, because starting one marks the whole film as completed.</div>
             </div>
             <div>
               <label><input id="onlyListed" type="checkbox" style="margin-right:8px" />Only update shows already on my list</label>
               <div class="help">Off: a show you start watching is added to Watching. On: shows that are not on any of your AniList lists are left alone.</div>
             </div>
           </div>
+          <div class="section-title" style="font-size:14px;margin:16px 0 8px">Set episodes by hand</div>
+          <div class="help" style="margin-bottom:8px">For what the apps cannot tell AniList: an episode watched somewhere else, "mark as watched" in the app, or one you started and did not finish. Changes reach AniList in about a minute.</div>
+          <div id="watchingList" style="font-size:14px"></div>
           <div class="section-title" style="font-size:14px;margin:16px 0 8px">Recent activity <a href="#" id="activityRefresh" style="color:#c9a0ff;font-weight:400;margin-left:8px">Refresh</a></div>
           <div id="activity" class="help" style="font-size:13px;line-height:1.7"></div>
         </div>
@@ -1212,7 +1216,10 @@ const CONFIGURE_HTML = `<!doctype html>
         anilistListsGroup.style.display = '';
         state.anilistLists.forEach(list => {
           const opt = document.createElement('option');
-          opt.value = 'al_' + list.name.replace(/\s+/g, '_');
+          // Two backslashes: this script sits inside a template string, and a
+          // single one is dropped on the way to the browser, which turned the
+          // pattern into "runs of the letter s" (Paused became Pau_ed).
+          opt.value = 'al_' + list.name.replace(/\\s+/g, '_');
           opt.textContent = list.name + (list.count ? ' (' + list.count + ')' : '');
           opt.disabled = state.selectedCatalogs.includes(opt.value);
           anilistListsGroup.appendChild(opt);
@@ -1340,6 +1347,10 @@ const CONFIGURE_HTML = `<!doctype html>
     const onlyListedEl = $('#onlyListed');
     const activityEl = $('#activity');
     const activityRefresh = $('#activityRefresh');
+    const watchingEl = $('#watchingList');
+    // Counts asked for with + and - that the server has not confirmed yet:
+    // AniList id -> { target, at }
+    const wanted = {};
     // Account state from the server: { user, lists, history, pending }
     let account = null;
 
@@ -1370,6 +1381,75 @@ const CONFIGURE_HTML = `<!doctype html>
       'anilist-login-expired': 'AniList login expired, log in again'
     };
 
+    function renderWatching() {
+      if (!account) { watchingEl.innerHTML = ''; return; }
+      const shows = account.watching || [];
+      if (shows.length === 0) { watchingEl.innerHTML = '<div class="help">Nothing in Watching yet.</div>'; return; }
+      watchingEl.innerHTML = shows.map(w => {
+        const pending = wanted[w.id];
+        const shown = pending ? pending.target : w.progress;
+        const total = w.episodes ? ' / ' + w.episodes : '';
+        const saving = pending ? ' <span style="opacity:.6">saving</span>' : '';
+        const button = (step, label, sign) =>
+          '<button type="button" class="btn btn-outline" data-adjust="' + w.id + '" data-step="' + step + '" aria-label="' + label + ': ' + escapeHtml(w.title) + '" style="padding:2px 12px;min-width:38px">' + sign + '</button>';
+        return '<div style="display:flex;align-items:center;gap:10px;padding:6px 0;border-bottom:1px solid rgba(255,255,255,.06)">' +
+          '<div style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + escapeHtml(w.title) + '</div>' +
+          '<div style="white-space:nowrap">' + shown + total + saving + '</div>' +
+          button(-1, 'One episode fewer', '&minus;') + button(1, 'One episode more', '+') +
+          '</div>';
+      }).join('');
+    }
+
+    // A count is confirmed once the server no longer has it waiting.
+    function settleWanted() {
+      if (!account) return;
+      const waiting = {};
+      (account.adjusting || []).forEach(a => { waiting[a.mediaId] = true; });
+      Object.keys(wanted).forEach(id => {
+        if (!waiting[id] && Date.now() - wanted[id].at > 4000) delete wanted[id];
+      });
+    }
+
+    let savePoll = null;
+    let savePolls = 0;
+    function pollUntilSaved() {
+      if (savePoll) return;
+      savePolls = 0;
+      savePoll = setInterval(async () => {
+        savePolls++;
+        await loadAccount(false);
+        if (Object.keys(wanted).length === 0 || savePolls > 50) { clearInterval(savePoll); savePoll = null; }
+      }, 6000);
+    }
+
+    watchingEl.addEventListener('click', async e => {
+      const btn = e.target.closest('[data-adjust]');
+      if (!btn || !account) return;
+      const id = Number(btn.getAttribute('data-adjust'));
+      const show = (account.watching || []).find(w => w.id === id);
+      if (!show) return;
+      const current = wanted[id] ? wanted[id].target : show.progress;
+      let target = current + Number(btn.getAttribute('data-step'));
+      if (target < 0) target = 0;
+      if (show.episodes && target > show.episodes) target = show.episodes;
+      if (target === current) return;
+      wanted[id] = { target: target, at: Date.now() };
+      renderWatching();
+      try {
+        const res = await fetch('/api/adjust', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ key: state.userId, mediaId: id, target: target })
+        });
+        if (!res.ok) throw new Error('refused');
+        pollUntilSaved();
+      } catch {
+        delete wanted[id];
+        renderWatching();
+        showToast('Could not save that. Try again.');
+      }
+    });
+
     function renderActivity() {
       if (!account) { activityEl.innerHTML = ''; return; }
       const rows = [];
@@ -1394,9 +1474,9 @@ const CONFIGURE_HTML = `<!doctype html>
         rows.push('<div>&#9203; ' + escapeHtml(q.videoId) + ' &middot; ' + when + '</div>');
       });
       (account.history || []).forEach(h => {
-        if (h.result === 'updated') {
+        if (h.result === 'updated' || h.result === 'set') {
           const total = h.total ? '/' + h.total : '';
-          const done = h.status === 'COMPLETED' ? ' &middot; completed' : '';
+          const done = (h.status === 'COMPLETED' ? ' &middot; completed' : '') + (h.result === 'set' ? ' &middot; set by hand' : '');
           rows.push('<div><span style="color:#22c55e">&#10003;</span> ' + escapeHtml(h.title) + ' &middot; episode ' + h.episode + total + done + ' <span style="opacity:.6">' + timeAgo(h.at) + '</span></div>');
         } else {
           const why = REASONS[h.reason] || h.reason || h.result;
@@ -1448,6 +1528,8 @@ const CONFIGURE_HTML = `<!doctype html>
       // The "no app id" note only matters while there is a login button to explain.
       anilistSetupNote.style.display = (!account && !ANILIST_CLIENT_ID) ? '' : 'none';
       renderActivity();
+      settleWanted();
+      renderWatching();
     }
 
     // Ask the server what it knows about this install key.
@@ -2882,12 +2964,32 @@ function normalizeTitle(text) {
 }
 
 /**
+ * How well one title matches a query, 0 for not at all. From best to worst:
+ * the title is the query; starts with it; contains it at a word start; every
+ * query word starts a word of the title; the query sits inside a word.
+ */
+function scoreTitle(title, q, words) {
+  if (title === q) return 1000;
+  if (title.startsWith(q + ' ')) return 600;
+  if (title.startsWith(q)) return 500;
+  if ((' ' + title).includes(' ' + q)) return 300;
+  const tokens = title.split(' ');
+  if (words.every(w => tokens.some(t => t.startsWith(w)))) return 200;
+  if (q.length >= 4 && title.includes(q)) return 120;
+  return 0;
+}
+
+/**
  * Title search. A result has to match the whole query, not one stray word of
  * it: "dr stone" finds Dr. STONE, not every title containing "dr" (Dream,
- * Drop). From best to worst:
- *   the title is the query; starts with it; contains it at a word start;
- *   every query word starts a word of the title; the query sits inside a
- *   word; the query is a genre or a studio; the description mentions it.
+ * Drop).
+ *
+ * A show is found by its main title or by any other title it is known by
+ * (`alt`, built by upload-to-kv.js: romaji, Japanese, short names), so
+ * "shingeki no kyojin", "進撃の巨人" and "aot" all find Attack on Titan. A
+ * match on another title ranks just under the same match on the main one.
+ * After titles come a query that is a genre or a studio, and last a
+ * description that mentions it.
  */
 function searchDatabase(catalogData, query, targetType = null) {
   const q = normalizeTitle(query);
@@ -2903,25 +3005,20 @@ function searchDatabase(catalogData, query, targetType = null) {
     if (targetType === 'series' && !isSeriesType(anime)) continue;
     if (targetType === 'movie' && !isMovieType(anime)) continue;
 
-    const name = normalizeTitle(anime.name);
-    let score = 0;
+    let score = scoreTitle(normalizeTitle(anime.name), q, words);
 
-    if (name === q) {
-      score = 1000;
-    } else if (name.startsWith(q + ' ')) {
-      score = 600;
-    } else if (name.startsWith(q)) {
-      score = 500;
-    } else if ((' ' + name).includes(' ' + q)) {
-      score = 300;
-    } else {
-      const tokens = name.split(' ');
-      if (words.every(w => tokens.some(t => t.startsWith(w)))) {
-        score = 200;
-      } else if (q.length >= 4 && name.includes(q)) {
-        score = 120;
-      } else if ((anime.genres || []).some(g => normalizeTitle(g) === q) ||
-                 (anime.studios || []).some(st => { const n = normalizeTitle(st); return n === q || n.startsWith(q + ' '); })) {
+    if (score < 960 && anime.alt) {
+      for (const title of anime.alt) {
+        // Cheap test first: most other titles share nothing with the query.
+        if (!title.includes(words[0])) continue;
+        const s = scoreTitle(title, q, words) - 40;
+        if (s > score) score = s;
+      }
+    }
+
+    if (score <= 0) {
+      if ((anime.genres || []).some(g => normalizeTitle(g) === q) ||
+          (anime.studios || []).some(st => { const n = normalizeTitle(st); return n === q || n.startsWith(q + ' '); })) {
         score = 60;
       } else if (q.length >= 5 && normalizeTitle(anime.description).includes(q)) {
         score = 20;
@@ -4697,13 +4794,14 @@ export default {
         await wantRefresh(env, key);
         ctx.waitUntil(requestSyncRun(env, { minGapMs: 30000 }).catch(() => {}));
       }
-      const [record, account, history, queue, lastSeen, trigger] = await Promise.all([
+      const [record, account, history, queue, lastSeen, trigger, adjusting] = await Promise.all([
         readLists(env, key),
         getAccount(env, key),
         readHistory(env, key),
         readQueue(env, key),
         agentLastSeen(env),
-        readDispatch(env)
+        readDispatch(env),
+        readAdjustments(env, key)
       ]);
       return jsonResponse({
         connected: true,
@@ -4716,10 +4814,33 @@ export default {
         history,
         pending: queue.map(q => ({ videoId: q.videoId, at: q.at, dueAt: q.dueAt, tries: q.tries, lastError: q.lastError })),
         syncLastSeen: lastSeen,
+        // For the + and - buttons: what is being watched, and the counts
+        // asked for that the sync job has not written yet.
+        watching: watchingEntries(record),
+        adjusting: adjusting.map(a => ({ mediaId: a.mediaId, target: a.target, tries: a.tries, lastError: a.lastError })),
         // Whether the worker can start the sync job itself, and how the last try went.
         trigger: { on: dispatchConfigured(env), at: trigger?.at || null, status: trigger?.status || null },
         map: mapInfo()
       });
+    }
+
+    // Set an episode count by hand - POST /api/adjust  { key, mediaId, target }
+    // The settings page's + and - buttons. The sync job writes it (lib/adjust.js).
+    if (path === '/api/adjust' && request.method === 'POST') {
+      let body;
+      try { body = await request.json(); } catch { return jsonResponse({ error: 'Bad request' }, { status: 400 }); }
+      const key = String(body?.key || '');
+      const mediaId = Number(body?.mediaId);
+      const target = Number(body?.target);
+      if (!/^k_[0-9a-f]{32}$/.test(key) || !Number.isInteger(mediaId) || mediaId <= 0 ||
+          !Number.isInteger(target) || target < 0 || target > 5000) {
+        return jsonResponse({ error: 'Bad request' }, { status: 400 });
+      }
+      const user = await getUserTokens(key, env);
+      if (!user?.anilistToken) return jsonResponse({ error: 'Not connected' }, { status: 404 });
+      await queueAdjustment(env, key, mediaId, target);
+      ctx.waitUntil(requestSyncRun(env).catch(() => {}));
+      return jsonResponse({ ok: true });
     }
 
     // Disconnect - POST /api/disconnect  { key }

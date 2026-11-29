@@ -34,6 +34,11 @@ import { database, addHistory, wantRefresh } from './db.js';
 
 const GIVE_UP_AFTER_MS = 3 * 24 * 3600 * 1000;
 
+// A film is marked Completed in one step, a bigger claim than one episode of
+// many, so it is not written until this long after it starts, whatever the
+// user's waiting time for episodes is.
+export const FILM_WAIT_MINUTES = 20;
+
 // Reasons a play can never be tracked. Not anime, or not an episode.
 const QUIET_REASONS = new Set(['unmapped-show', 'unsupported-id', 'special', 'unmapped-id', 'no-movie-entry']);
 
@@ -100,7 +105,8 @@ export async function recordPlay(env, installKey, videoId, type, settings, deps)
   if (!db) return { queued: false, reason: 'no-database' };
 
   const now = Date.now();
-  const delayMs = Math.max(0, settings.delayMinutes || 0) * 60000;
+  const minutes = Math.max(0, settings.delayMinutes || 0);
+  const delayMs = (candidate.movie ? Math.max(minutes, FILM_WAIT_MINUTES) : minutes) * 60000;
   const slot = candidate.anilist ? 'al' + candidate.anilist : 'mal' + candidate.mal;
   await db.prepare(
     `INSERT OR REPLACE INTO plays (install_key, slot, video_id, type, candidate, only_listed, at, due_at, tries, last_error)

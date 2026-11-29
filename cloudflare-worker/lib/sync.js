@@ -16,6 +16,7 @@
 import { database, touchAgent, removeAccount } from './db.js';
 import { duePlays, applyOutcome } from './tracker.js';
 import { storeLists, deleteLists } from './lists.js';
+import { dueAdjustments, applyAdjustment } from './adjust.js';
 
 // Lists are refetched this often while a client has asked for a list row in
 // the last day, and this often when nobody has.
@@ -45,11 +46,12 @@ export function checkSyncAuth(request, env) {
  */
 export async function buildWork(env, getUser) {
   const db = await database(env);
-  if (!db) return { now: Date.now(), accounts: [], plays: [], nextDueAt: null };
+  if (!db) return { now: Date.now(), accounts: [], plays: [], adjustments: [], nextDueAt: null };
   await touchAgent(env);
 
   const now = Date.now();
   const plays = await duePlays(env, now);
+  const adjustments = await dueAdjustments(env, now);
   const { results: rows } = await db.prepare('SELECT * FROM accounts').all();
 
   const accounts = [];
@@ -60,7 +62,8 @@ export async function buildWork(env, getUser) {
       || (inUse && stale > LISTS_MAX_AGE_ACTIVE_MS)
       || stale > LISTS_MAX_AGE_IDLE_MS;
     const verify = row.verified !== 1;
-    const hasPlays = plays.some(p => p.installKey === row.install_key);
+    const hasPlays = plays.some(p => p.installKey === row.install_key)
+      || adjustments.some(a => a.installKey === row.install_key);
     if (!refresh && !verify && !hasPlays) continue;
 
     const user = await getUser(row.install_key);
@@ -77,9 +80,15 @@ export async function buildWork(env, getUser) {
 
   // The earliest queued play that is not due yet, so a run that is already
   // going can wait for it instead of leaving it to the next one.
-  const next = await db.prepare('SELECT MIN(due_at) AS due FROM plays WHERE due_at > ?').bind(now).first();
+  const next = await db.prepare(
+    `SELECT MIN(due) AS due FROM (
+       SELECT MIN(due_at) AS due FROM plays WHERE due_at > ?1
+       UNION ALL
+       SELECT MIN(due_at) AS due FROM adjustments WHERE due_at > ?1
+     )`
+  ).bind(now).first();
 
-  return { now, accounts, plays, nextDueAt: next?.due ?? null };
+  return { now, accounts, plays, adjustments, nextDueAt: next?.due ?? null };
 }
 
 /**
@@ -103,6 +112,15 @@ export async function applyReport(env, report, deps) {
     if (item.outcome.loginExpired) {
       const user = await deps.getUser(item.play.installKey);
       if (user) await deps.saveUser(item.play.installKey, { ...user, loginExpired: true });
+    }
+  }
+
+  for (const item of report.adjustments || []) {
+    if (!item?.adjustment?.installKey || !item.outcome) continue;
+    await applyAdjustment(env, item.adjustment, item.outcome);
+    if (item.outcome.loginExpired) {
+      const user = await deps.getUser(item.adjustment.installKey);
+      if (user) await deps.saveUser(item.adjustment.installKey, { ...user, loginExpired: true });
     }
   }
 
