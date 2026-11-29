@@ -8,8 +8,14 @@
  * case. This builds the page for any kitsu:, mal: or anilist: id.
  *
  * Sources, in order: Kitsu's public API (episode titles, dates, artwork),
- * then the user's own stored AniList lists (enough for a page with numbered
- * episodes). AniList itself is not asked: it blocks Cloudflare.
+ * then what is already stored from AniList: the user's own lists and the
+ * rows file (enough for a page with numbered episodes, and the trailer).
+ * AniList itself is not asked: it blocks Cloudflare.
+ *
+ * These pages are plainer than the ones the apps build from an IMDb id (no
+ * cast, no "more like this"). Films get an IMDb id wherever one exists
+ * (scripts/find-film-ids.mjs); what is left here is mostly films that have
+ * not come out yet, for which a trailer and a date are what there is.
  */
 
 import { findByAnilist, findByKitsu, findByMal } from './idmap.js';
@@ -49,13 +55,44 @@ function cleanText(text) {
     .trim();
 }
 
+/**
+ * Everything stored about one AniList entry. The same entry can be in the
+ * user's lists and in the rows file, and each knows things the other does
+ * not (progress in one, the trailer in the other): the first to have a
+ * value keeps it.
+ */
 function findStoredEntry(record, anilistId) {
   if (!record?.lists || !anilistId) return null;
+  let merged = null;
   for (const list of record.lists) {
     const hit = list.entries.find(e => e.id === anilistId);
-    if (hit) return hit;
+    if (!hit) continue;
+    if (!merged) { merged = { ...hit }; continue; }
+    for (const [key, value] of Object.entries(hit)) {
+      if (merged[key] == null || merged[key] === '') merged[key] = value;
+    }
   }
-  return null;
+  return merged;
+}
+
+/** A YouTube trailer, in the form Stremio reads and the one Nuvio reads. */
+function addTrailer(meta, youtubeId) {
+  if (!youtubeId || meta.trailers?.length) return;
+  meta.trailers = [{ source: youtubeId, type: 'Trailer' }];
+  meta.trailerStreams = [{ title: meta.name, ytId: youtubeId }];
+}
+
+/** Fill what a page is still missing from the stored AniList data. */
+function addStoredDetails(meta, entry) {
+  if (!entry) return;
+  addTrailer(meta, entry.yt);
+  if (!meta.releaseInfo && entry.year) meta.releaseInfo = String(entry.year);
+  if (!meta.released && entry.date) meta.released = new Date(entry.date + 'T00:00:00Z').toISOString();
+  if (!meta.runtime && entry.min) meta.runtime = entry.min + ' min';
+  if (!meta.description && entry.description) meta.description = entry.description;
+  if (!meta.background && (entry.banner || entry.image)) meta.background = entry.banner || entry.image;
+  if (!meta.imdbRating && entry.score) meta.imdbRating = (entry.score / 10).toFixed(1);
+  if (entry.country && !meta.country) meta.country = entry.country;
 }
 
 async function kitsuJson(path, fetchImpl) {
@@ -80,9 +117,14 @@ async function fromKitsu(parsed, fetchImpl) {
     description: cleanText(a.synopsis),
     genres: [],
   };
-  if (a.startDate) meta.releaseInfo = a.startDate.slice(0, 4);
+  if (a.startDate) {
+    meta.releaseInfo = a.startDate.slice(0, 4);
+    meta.released = new Date(a.startDate + 'T00:00:00Z').toISOString();
+  }
   if (a.averageRating) meta.imdbRating = (parseFloat(a.averageRating) / 10).toFixed(1);
-  if (a.episodeLength) meta.runtime = a.episodeLength + ' min';
+  const minutes = isMovie ? (a.totalLength || a.episodeLength) : a.episodeLength;
+  if (minutes) meta.runtime = minutes + ' min';
+  addTrailer(meta, a.youtubeVideoId);
   if (isMovie) return meta;
 
   const known = new Map();
@@ -129,8 +171,7 @@ function fromStoredEntry(parsed, entry) {
     description: entry.description || '',
     genres: entry.genres || [],
   };
-  if (entry.year) meta.releaseInfo = String(entry.year);
-  if (entry.score) meta.imdbRating = (entry.score / 10).toFixed(1);
+  addStoredDetails(meta, entry);
   if (isMovie) return meta;
 
   const count = Math.max(entry.episodes || 0, entry.next ? entry.next - 1 : 0, entry.progress || 0, 1);
@@ -171,6 +212,7 @@ export async function buildFallbackMeta(rawId, { record = null, fetchImpl = fetc
         if (stored) {
           if (meta.genres.length === 0) meta.genres = stored.genres || [];
           if (stored.title) meta.name = stored.title;
+          addStoredDetails(meta, stored);
         }
         return meta;
       }

@@ -66,6 +66,7 @@ export function slimMedia(m) {
     country: m.countryOfOrigin || null,
     image: m.coverImage?.extraLarge || m.coverImage?.large || null,
     banner: m.bannerImage || null,
+    yt: m.trailer?.site === 'youtube' && m.trailer.id ? m.trailer.id : null,   // trailer, for pages the addon builds itself
     description: clean(m.description).slice(0, 320),
   };
 }

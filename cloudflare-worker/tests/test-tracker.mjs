@@ -29,6 +29,7 @@ import * as Rows from '../lib/rows.js';
 import { readLists, metasForCatalog } from '../lib/lists.js';
 import { stremioIdForAnilist, findByImdb } from '../lib/idmap.js';
 import { pickFilm, pageFits, dropShared } from '../../scripts/film-match.mjs';
+import { buildFallbackMeta, parseMetaId } from '../lib/meta.js';
 
 const tv = (id, episodes, title, sequel, extra = {}) => ({
   id, idMal: null, format: 'TV', episodes, status: episodes ? 'FINISHED' : 'RELEASING',
@@ -775,6 +776,29 @@ await test('a film given an id opens by its IMDb id, and a play of that id finds
     checked++;
   }
   assert.ok(checked > ids.length * 0.9, 'nearly every looked-up film is in the id table');
+});
+
+await test('a film with no IMDb id still gets a trailer, a date and a length on the page the addon builds', async () => {
+  // Known only to AniList: the page comes from what the rows file stores.
+  const film = { id: 99900001, format: 'MOVIE', title: 'A Film Next Year', year: 2027, date: '2027-03-05', min: 104, score: 77,
+    genres: ['Drama'], image: 'https://img.example/p.jpg', banner: null, description: 'Not out yet.', yt: 'abc123XYZ_0' };
+  const lists = { lists: [{ entries: [{ id: 99900001, title: 'A Film Next Year', format: 'MOVIE', progress: 0, genres: ['Drama'] }] }, { entries: [film] }] };
+  const page = await buildFallbackMeta('anilist:99900001', { record: lists, fetchImpl: async () => { throw new Error('no network needed'); } });
+  assert.equal(page.type, 'movie');
+  assert.deepEqual(page.trailers, [{ source: 'abc123XYZ_0', type: 'Trailer' }], 'the trailer comes from the rows file even when the user\'s list has the film too');
+  assert.equal(page.trailerStreams[0].ytId, 'abc123XYZ_0');
+  assert.deepEqual({ year: page.releaseInfo, length: page.runtime, day: page.released.slice(0, 10) }, { year: '2027', length: '104 min', day: '2027-03-05' });
+
+  // Known to Kitsu: its trailer and date are used, AniList fills the gaps.
+  const parsed = parseMetaId('kitsu:51146');
+  const kitsu = async () => new Response(JSON.stringify({ data: { attributes: {
+    subtype: 'movie', canonicalTitle: 'Kitsu Title', startDate: '2026-12-25', youtubeVideoId: 'kitsuTrailer1', totalLength: 0, episodeLength: null,
+  } } }));
+  const stored = parsed.anilist ? { lists: [{ entries: [{ ...film, id: parsed.anilist, yt: 'ignoredWhenKitsuHasOne' }] }] } : null;
+  const fromKitsu = await buildFallbackMeta('kitsu:51146', { record: stored, fetchImpl: kitsu });
+  assert.equal(fromKitsu.trailers[0].source, 'kitsuTrailer1');
+  assert.equal(fromKitsu.released.slice(0, 10), '2026-12-25');
+  if (stored) assert.equal(fromKitsu.runtime, '104 min', 'the length Kitsu does not know comes from AniList');
 });
 
 console.log('\nsettings page');

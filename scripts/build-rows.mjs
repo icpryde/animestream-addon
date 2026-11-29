@@ -37,6 +37,7 @@ const FIELDS = `
   nextAiringEpisode { episode airingAt }
   coverImage { extraLarge large }
   bannerImage
+  trailer { id site }
   description(asHtml: false)
 `;
 

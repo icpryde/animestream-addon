@@ -2650,7 +2650,7 @@ async function handleMeta(type, id, getCatalog, getListRecord = null) {
   // only when neither knows the id does the stock catalog get a try.
   const isFallbackId = !!parseMetaId(baseId);
   if (isFallbackId) {
-    const cacheKey = `fbm:${baseId}`;
+    const cacheKey = `fbm2:${baseId}`;
     const cachedMeta = await edgeCacheGet(cacheKey);
     if (cachedMeta) return { meta: cachedMeta };
     const record = getListRecord ? await getListRecord() : null;
