@@ -119,7 +119,10 @@ async function fromKitsu(parsed, fetchImpl) {
   };
   if (a.startDate) {
     meta.releaseInfo = a.startDate.slice(0, 4);
-    meta.released = new Date(a.startDate + 'T00:00:00Z').toISOString();
+    // Kitsu files "some time that year" as 31 December. For something that
+    // is not out yet that is a guess, not a release date.
+    const out = a.status === 'finished' || a.status === 'current';
+    if (out || !a.startDate.endsWith('-12-31')) meta.released = new Date(a.startDate + 'T00:00:00Z').toISOString();
   }
   if (a.averageRating) meta.imdbRating = (parseFloat(a.averageRating) / 10).toFixed(1);
   const minutes = isMovie ? (a.totalLength || a.episodeLength) : a.episodeLength;

@@ -799,6 +799,11 @@ await test('a film with no IMDb id still gets a trailer, a date and a length on 
   assert.equal(fromKitsu.trailers[0].source, 'kitsuTrailer1');
   assert.equal(fromKitsu.released.slice(0, 10), '2026-12-25');
   if (stored) assert.equal(fromKitsu.runtime, '104 min', 'the length Kitsu does not know comes from AniList');
+
+  // Kitsu's "some time in 2027" is a year, not a day.
+  const vague = async () => new Response(JSON.stringify({ data: { attributes: { subtype: 'movie', canonicalTitle: 'Later', startDate: '2027-12-31', status: 'unreleased' } } }));
+  const later = await buildFallbackMeta('kitsu:51146', { record: null, fetchImpl: vague });
+  assert.deepEqual({ year: later.releaseInfo, day: later.released }, { year: '2027', day: undefined });
 });
 
 console.log('\nsettings page');
