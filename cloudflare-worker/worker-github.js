@@ -23,7 +23,7 @@ const CACHE_TTL = 21600; // 6 hours cache for GitHub data (catalog is static, ra
 const CACHE_BUSTER = 'v17'; // Change this to bust cache after catalog updates (also names the KV catalog keys)
 // Folded into edge-cached responses only. Bump when a deploy changes what a
 // cached response says (manifest name, ids, page layout) without new data.
-const RESPONSE_CACHE_VERSION = 'r3';
+const RESPONSE_CACHE_VERSION = 'r4';
 // Part of the icon's address, so apps and browsers fetch a redrawn icon at once.
 const LOGO_VERSION = '2';
 const MANIFEST_CACHE_TTL = 3600; // 1 hour: a renamed or re-versioned addon shows up the same day
@@ -248,8 +248,10 @@ function edgeResponseCacheKey(path) {
   const catMatch = path.match(/^(?:\/([^\/]+))?\/catalog\/([^\/]+)\/([^\/]+)(?:\/(.+))?\.json$/);
   if (catMatch) {
     const [, cfgStr, type, id, extraStr] = catMatch;
-    if (type !== 'anime') return `${base}/cat-empty/${canonExtra(extraStr)}`;
     const isSearch = SEARCH_CATALOG_IDS.has(id);
+    // Search rows are typed 'series' and 'movie'. They must be told apart by
+    // id here, or one row's cached answer is served for the other.
+    if (type !== 'anime' && !isSearch) return `${base}/cat-empty/${canonExtra(extraStr)}`;
     if (!isSearch && !BUILTIN_CATALOG_IDS.has(id)) return null;
     const config = parseConfig(cfgStr);
     // Only config fields that change output go in the key
@@ -2855,58 +2857,75 @@ function formatAnimeMeta(anime) {
 
 // ===== SEARCH FUNCTION =====
 
+// Lowercase, accents and punctuation dropped: "Dr. STONE" and "dr stone",
+// "Steins;Gate" and "steins gate", "Re:ZERO" and "re zero" all compare equal.
+function normalizeTitle(text) {
+  return String(text || '')
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/[̀-ͯ]/g, '')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
+}
+
+/**
+ * Title search. A result has to match the whole query, not one stray word of
+ * it: "dr stone" finds Dr. STONE, not every title containing "dr" (Dream,
+ * Drop). From best to worst:
+ *   the title is the query; starts with it; contains it at a word start;
+ *   every query word starts a word of the title; the query sits inside a
+ *   word; the query is a genre or a studio; the description mentions it.
+ */
 function searchDatabase(catalogData, query, targetType = null) {
-  if (!query || query.length < 2) return [];
-  
-  const normalizedQuery = query.toLowerCase().trim();
-  const queryWords = normalizedQuery.split(/\s+/).filter(w => w.length > 1);
-  
+  const q = normalizeTitle(query);
+  if (q.length < 2) return [];
+  const words = q.split(' ');
+
   const scored = [];
-  
+
   for (const anime of catalogData) {
     // In search, allow recaps and music videos (just exclude blacklisted non-anime)
     if (isHiddenDuplicate(anime)) continue;
     if (isNonAnime(anime)) continue;
     if (targetType === 'series' && !isSeriesType(anime)) continue;
     if (targetType === 'movie' && !isMovieType(anime)) continue;
-    
-    const name = (anime.name || '').toLowerCase();
-    const description = (anime.description || '').toLowerCase();
-    const genres = (anime.genres || []).map(g => g.toLowerCase());
-    const studios = (anime.studios || []).map(s => s.toLowerCase());
-    
+
+    const name = normalizeTitle(anime.name);
     let score = 0;
-    
-    if (name === normalizedQuery) {
-      score += 1000;
-    } else if (name.startsWith(normalizedQuery)) {
-      score += 500;
-    } else if (name.includes(normalizedQuery)) {
-      score += 200;
+
+    if (name === q) {
+      score = 1000;
+    } else if (name.startsWith(q + ' ')) {
+      score = 600;
+    } else if (name.startsWith(q)) {
+      score = 500;
+    } else if ((' ' + name).includes(' ' + q)) {
+      score = 300;
+    } else {
+      const tokens = name.split(' ');
+      if (words.every(w => tokens.some(t => t.startsWith(w)))) {
+        score = 200;
+      } else if (q.length >= 4 && name.includes(q)) {
+        score = 120;
+      } else if ((anime.genres || []).some(g => normalizeTitle(g) === q) ||
+                 (anime.studios || []).some(st => { const n = normalizeTitle(st); return n === q || n.startsWith(q + ' '); })) {
+        score = 60;
+      } else if (q.length >= 5 && normalizeTitle(anime.description).includes(q)) {
+        score = 20;
+      }
     }
-    
-    for (const word of queryWords) {
-      if (name.includes(word)) score += 50;
-    }
-    
-    for (const word of queryWords) {
-      if (genres.some(g => g.includes(word))) score += 30;
-      if (studios.some(s => s.includes(word))) score += 30;
-    }
-    
-    if (description.includes(normalizedQuery)) score += 20;
-    
+
     if (score > 0) {
       score += (anime.rating || 0) / 10;
       scored.push({ anime, score });
     }
   }
-  
+
   scored.sort((a, b) => {
     if (b.score !== a.score) return b.score - a.score;
     return (b.anime.rating || 0) - (a.anime.rating || 0);
   });
-  
+
   return scored.map(s => s.anime);
 }
 
