@@ -47,7 +47,7 @@ const CACHE_TTL = 21600; // 6 hours cache for GitHub data (catalog is static, ra
 const CACHE_BUSTER = 'v17'; // Change this to bust cache after catalog updates (also names the KV catalog keys)
 // Folded into edge-cached responses only. Bump when a deploy changes what a
 // cached response says (manifest name, ids, page layout) without new data.
-const RESPONSE_CACHE_VERSION = 'r10';
+const RESPONSE_CACHE_VERSION = 'r11';
 // Part of the icon's address, so apps and browsers fetch a redrawn icon at once.
 const LOGO_VERSION = '2';
 const MANIFEST_CACHE_TTL = 3600; // 1 hour: a renamed or re-versioned addon shows up the same day
@@ -2108,7 +2108,9 @@ function scoreTitle(title, q, words) {
   if (title.startsWith(q)) return 500;
   if ((' ' + title).includes(' ' + q)) return 300;
   const tokens = title.split(' ');
-  if (words.every(w => tokens.some(t => t.startsWith(w)))) return 200;
+  // Every query word starts a word of the title. A word of one or two
+  // letters has to be a whole word, or "dr stone" also finds "dragon stone".
+  if (words.every(w => tokens.some(t => (w.length < 3 ? t === w : t.startsWith(w))))) return 200;
   if (q.length >= 4 && title.includes(q)) return 120;
   return 0;
 }
