@@ -46,6 +46,12 @@ split in two:
 - **Two refresh jobs** keep the data current: `daily-rows.yml` rebuilds the
   rows from AniList every day, and `weekly-update.yml` refreshes the search
   index and the season matching table, runs the tests, and redeploys.
+- **Films open by IMDb id** wherever one exists, because that is what makes
+  Stremio and Nuvio show their full page (cast, trailers, more like this).
+  The id table the addon starts from knows about two films in three;
+  `scripts/find-film-ids.mjs` looks up the rest each week (by AniList id,
+  then by title, year and running time) and keeps them in
+  `data/film-ids.json`. A wrong match can be corrected there under `fixed`.
 
 ## Running your own
 

@@ -27,6 +27,8 @@ import { queueAdjustment, readAdjustments, planSetProgress } from '../lib/adjust
 import { NEW_EPISODES, describeLists, watchingEntries } from '../lib/lists.js';
 import * as Rows from '../lib/rows.js';
 import { readLists, metasForCatalog } from '../lib/lists.js';
+import { stremioIdForAnilist, findByImdb } from '../lib/idmap.js';
+import { pickFilm, pageFits, dropShared } from '../../scripts/film-match.mjs';
 
 const tv = (id, episodes, title, sequel, extra = {}) => ({
   id, idMal: null, format: 'TV', episodes, status: episodes ? 'FINISHED' : 'RELEASING',
@@ -696,6 +698,83 @@ await test('cards: seasons of one show share a card, named after the show in ran
 
   const unknown = Rows.rowMetas([e(999999901, 'Too new for the id map')], { byId });
   assert.equal(unknown[0].id, 'anilist:999999901', 'a show the id map does not know yet still gets a card');
+});
+
+console.log('\nfilm ids');
+
+await test('a film is matched to its IMDb title only when title, year and position leave no doubt', async () => {
+  const hit = (imdb, name, year, queries = 1, top = false, known = false) => ({ imdb, name, year, queries, top, known });
+
+  // Same title, a year that fits.
+  const dunk = { title: 'THE FIRST SLAM DUNK', alt: [], year: 2022 };
+  assert.equal(pickFilm(dunk, [hit('tt15242330', 'The First Slam Dunk', 2022, 3, true)]).imdb, 'tt15242330');
+
+  // Parts of one series in the same year: the words decide.
+  const part1 = { title: 'PSYCHO-PASS: Sinners of the System 1 - Crime and Punishment', alt: [], year: 2019 };
+  const parts = [
+    hit('tt11078522', 'Psycho-Pass: Sinners of the System Case.3 on the Other Side of Love and Hate', 2019, 2),
+    hit('tt10443844', 'Psycho-Pass: Sinners of the System Case.1 Crime and Punishment', 2019, 2, true),
+  ];
+  assert.equal(pickFilm(part1, parts).imdb, 'tt10443844');
+
+  // A romaji title against an English one: no shared words, so only a result
+  // that led the list for more than one of our titles is believed.
+  const paradise = { title: 'Rakuen Tsuihou: Kokoro no Resonance', alt: ['楽園追放 心のレゾナンス'], year: 2026 };
+  const led = [hit('tt31068334', 'Liberated from Paradise', 2026, 3, true), hit('tt51311212', 'Liberated from Paradise: Resonance of the Heart', 2026, 1)];
+  assert.deepEqual(pickFilm(paradise, led).imdb, 'tt31068334');
+  assert.equal(pickFilm(paradise, [hit('tt31068334', 'Liberated from Paradise', 2026, 1, true), hit('tt51311212', 'Something Else', 2026, 1)]), null, 'seen once is not enough');
+
+  // The wrong year is never the film, however good the title.
+  const next = { title: 'GIRLS BAND CRY THE MOVIE', alt: [], year: 2027 };
+  assert.equal(pickFilm(next, [hit('tt39388288', 'Girls Band Cry The Movie: Hey, Our Future', 2025, 2, true)]), null);
+
+  // No year on our side (an unannounced date): only the very same title counts.
+  const part2 = { title: 'Made in Abyss: Mezameru Shinpi Part 2', alt: [], year: null };
+  assert.equal(pickFilm(part2, [hit('tt38864557', 'Made in Abyss: Awakening Mystery', 2026, 2, true)]), null);
+  assert.equal(pickFilm({ title: 'KILLTUBE', alt: [], year: null }, [hit('tt38263809', 'Killtube', null, 1, true)]).imdb, 'tt38263809');
+
+  // Two IMDb titles with our exact name: the one the search prefers, or neither.
+  const letter = { title: 'Your Letter', alt: [], year: 2025 };
+  assert.equal(pickFilm(letter, [hit('tt38266673', 'Your Letter', 2024, 3, true), hit('tt33384384', 'Your Letter', 2024, 1)]).imdb, 'tt38266673');
+  assert.equal(pickFilm(letter, [hit('tt38266673', 'Your Letter', 2024, 2, true), hit('tt33384384', 'Your Letter', 2024, 2)]), null);
+
+  // An id database that links this very entry wins over a better-looking title.
+  assert.equal(pickFilm(dunk, [hit('tt1', 'The First Slam Dunk', 2022, 3, true), hit('tt2', 'Slam Dunk the Movie', 2022, 0, false, true)]).imdb, 'tt2');
+
+  // One IMDb title cannot be two films.
+  assert.deepEqual(dropShared([{ id: 1, imdb: 'tt9' }, { id: 2, imdb: 'tt9' }, { id: 3, imdb: 'tt8' }]).map(f => f.id), [3]);
+});
+
+await test('the page behind a match is checked: a film, the right length, and animation when the title is weak', async () => {
+  const page = extra => ({ type: 'movie', year: 2025, minutes: 118, genres: ['Animation', 'Comedy'], ...extra });
+  const nobody = { title: 'Nobody', year: 2025, min: 118 };
+  const same = { imdb: 'tt36733027', why: 'same title' };
+  assert.equal(pageFits(nobody, same, page()), true);
+  assert.equal(pageFits(nobody, same, page({ genres: ['Action', 'Thriller'] })), false, 'a one-word title needs the page to be animation');
+  assert.equal(pageFits(nobody, same, page({ minutes: 92 })), false, 'the running time has to fit');
+  assert.equal(pageFits(nobody, same, page({ type: 'series' })), false);
+  assert.equal(pageFits(nobody, same, page({ genres: [], minutes: null })), false, 'nothing to go on');
+  assert.equal(pageFits(nobody, same, page({ genres: [] })), true, 'no genres yet, but exactly as long');
+
+  // A puppet show AniList lists: IMDb does not call it animation, the link is enough.
+  const puppets = { title: 'Thunderbolt Fantasy Sword Seekers -The Finale-', year: 2025, min: 90 };
+  assert.equal(pageFits(puppets, { why: 'linked' }, page({ minutes: 90, genres: ['Action', 'Fantasy'] })), true);
+  assert.equal(pageFits(puppets, { why: 'leading result' }, page({ minutes: 90, genres: ['Action', 'Fantasy'] })), false);
+});
+
+await test('a film given an id opens by its IMDb id, and a play of that id finds the AniList entry again', async () => {
+  const found = JSON.parse(readFileSync(new URL('../../data/film-ids.json', import.meta.url), 'utf8')).found;
+  const ids = Object.keys(found).map(Number);
+  assert.ok(ids.length > 50, 'the lookup file has films in it');
+  let checked = 0;
+  for (const id of ids) {
+    const card = stremioIdForAnilist(id, 'MOVIE');
+    if (card.id !== found[id].imdb) continue;      // the id table's own source has since learned another id
+    assert.equal(card.type, 'movie');
+    assert.ok(findByImdb(card.id).some(e => e.anilist === id), `tt id of ${id} leads back to it`);
+    checked++;
+  }
+  assert.ok(checked > ids.length * 0.9, 'nearly every looked-up film is in the id table');
 });
 
 console.log('\nsettings page');

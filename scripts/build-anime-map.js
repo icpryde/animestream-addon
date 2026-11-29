@@ -14,6 +14,11 @@
  * this IMDb show is AniList entry 100166" and "the second cour starts 12
  * episodes into TVDB season 1".
  *
+ * Films: the source knows the IMDb id of about two films in three. The
+ * rest are filled in from data/film-ids.json, which scripts/find-film-ids.mjs
+ * keeps (looked up by AniList id, then by title, year and running time).
+ * An IMDb id is what makes Stremio and Nuvio show their full page.
+ *
  * Usage: node scripts/build-anime-map.js [path/to/anime-list-full.json]
  *        (downloads the current list when no path is given)
  */
@@ -23,6 +28,7 @@ const path = require('path');
 
 const SOURCE_URL = 'https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-full.json';
 const OUT_PATH = path.join(__dirname, '..', 'cloudflare-worker', 'lib', 'anime-map.json');
+const FILM_IDS_PATH = path.join(__dirname, '..', 'data', 'film-ids.json');
 
 // Row layout (keep in sync with cloudflare-worker/lib/idmap.js):
 //   [anilist, mal, kitsu, imdbNumber, tvdbSeason, tvdbOffset, typeCode]
@@ -47,6 +53,42 @@ async function loadSource(localPath) {
   const res = await fetch(SOURCE_URL);
   if (!res.ok) throw new Error(`Download failed: HTTP ${res.status}`);
   return res.json();
+}
+
+/**
+ * Give films the IMDb ids that were looked up for them. The source wins where
+ * it has an id of its own, and an IMDb id that already belongs to another
+ * entry is never handed out twice.
+ */
+function addFilmIds(rows) {
+  if (!fs.existsSync(FILM_IDS_PATH)) return 0;
+  const state = JSON.parse(fs.readFileSync(FILM_IDS_PATH, 'utf8'));
+  const wanted = new Map();
+  for (const [id, entry] of Object.entries(state.found || {})) wanted.set(Number(id), { imdb: entry.imdb, mal: entry.mal });
+  for (const [id, imdb] of Object.entries(state.fixed || {})) {
+    if (imdb) wanted.set(Number(id), { imdb, mal: wanted.get(Number(id))?.mal });
+    else wanted.delete(Number(id));
+  }
+
+  const byAnilist = new Map(rows.map(row => [row[0], row]));
+  const taken = new Set(rows.filter(row => row[3]).map(row => row[3]));
+  let added = 0;
+  for (const [anilist, { imdb, mal }] of wanted) {
+    const number = imdbNumber(imdb);
+    if (!number || taken.has(number)) continue;
+    const row = byAnilist.get(anilist);
+    if (row && row[3]) continue;
+    if (row) {
+      // The lookup checked that this IMDb title is a film, whatever the
+      // source filed the entry under.
+      row[3] = number; row[4] = -1; row[5] = 0; row[6] = TYPE_CODES.MOVIE;
+    } else {
+      rows.push([anilist, intOr(mal, 0), 0, number, -1, 0, TYPE_CODES.MOVIE]);
+    }
+    taken.add(number);
+    added++;
+  }
+  return added;
 }
 
 async function main() {
@@ -94,6 +136,8 @@ async function main() {
     ]);
   }
 
+  const filmsAdded = addFilmIds(rows);
+
   rows.sort((a, b) => a[0] - b[0]);
 
   const out = {
@@ -108,6 +152,7 @@ async function main() {
   const withSeason = rows.filter(r => r[3] && r[4] >= 0).length;
   console.log(`anime-map: ${rows.length} AniList entries`);
   console.log(`  with an IMDb id:      ${withImdb} (${inherited} borrowed from a sibling season)`);
+  console.log(`  films given an id:    ${filmsAdded} (from data/film-ids.json)`);
   console.log(`  with a TVDB season:   ${withSeason}`);
   console.log(`  with a Kitsu id:      ${rows.filter(r => r[2]).length}`);
   console.log(`  written: ${OUT_PATH} (${(fs.statSync(OUT_PATH).size / 1024).toFixed(0)} KB)`);

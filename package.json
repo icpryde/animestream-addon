@@ -7,6 +7,7 @@
     "test": "node cloudflare-worker/tests/test-tracker.mjs",
     "check-mapping": "node cloudflare-worker/tests/check-mapping.mjs",
     "rows": "node scripts/build-rows.mjs",
+    "film-ids": "node scripts/find-film-ids.mjs",
     "upload": "node cloudflare-worker/upload-to-kv.js rows filters index titles",
     "deploy": "cd cloudflare-worker && npx wrangler deploy",
     "sync": "node agent/sync.mjs"
