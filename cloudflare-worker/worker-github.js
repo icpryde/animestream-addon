@@ -26,7 +26,7 @@
 
 import { mapInfo, resolveVideo } from './lib/idmap.js';
 import { readLists, deleteLists, metasForCatalog, describeLists, watchingEntries } from './lib/lists.js';
-import { withTitledPosters, prefsOf, cleanPrefs } from './lib/posters.js';
+import { withTitledPosters, titledForCards, prefsOf, cleanPrefs } from './lib/posters.js';
 import { queueAdjustment, readAdjustments } from './lib/adjust.js';
 import { recordPlay, readQueue } from './lib/tracker.js';
 import { buildFallbackMeta, parseMetaId } from './lib/meta.js';
@@ -2954,7 +2954,12 @@ export default {
         const allMetas = metasForCatalog(record, listName);
         const listSkip = parseInt(extra.skip) || 0;
         let listMetas = allMetas.slice(listSkip, listSkip + PAGE_SIZE);
-        if (titledPosters) listMetas = withTitledPosters(listMetas, (await loadRows())?.titledSet);
+        if (titledPosters) {
+          // A list holds shows the rows build never checked; those are
+          // looked up here the first time and remembered.
+          const titled = await titledForCards(env.API_CACHE, listMetas, (await loadRows())?.titledSet);
+          listMetas = withTitledPosters(listMetas, titled);
+        }
         if (config.rpdbApiKey) {
           listMetas = listMetas.map(meta => applyRpdbPoster(meta, config.rpdbApiKey));
         }

@@ -51,6 +51,32 @@ export function prefsOf(user) {
 }
 
 /**
+ * Ask the image host about each id once. Only the headers are fetched.
+ * @returns {Promise<Map<number, boolean|null>>} true, false, or null for "could not tell"
+ */
+async function checkTitledPosters(ids, fetchImpl, workers) {
+  const result = new Map();
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.max(1, workers) }, async () => {
+    while (next < ids.length) {
+      const id = ids[next++];
+      let state = null;
+      try {
+        const res = await fetchImpl(titledPosterUrl(id), { method: 'HEAD' });
+        if (res.status === 200) state = true;
+        else if (res.status === 404) state = false;
+      } catch { /* could not tell */ }
+      result.set(imdbNumber(id), state);
+    }
+  }));
+  return result;
+}
+
+function imdbIdsOf(values) {
+  return [...new Set([...values].filter(id => imdbNumber(id) != null).map(id => String(id).split(':')[0]))];
+}
+
+/**
  * Which of these IMDb ids have a titled poster. Runs in the rows build.
  *
  * An id that could not be checked (the image host did not answer) keeps
@@ -63,21 +89,62 @@ export function prefsOf(user) {
  * @returns {Promise<number[]>} IMDb numbers, sorted
  */
 export async function findTitledPosters(imdbIds, { fetchImpl = fetch, previous = new Set(), workers = 8 } = {}) {
-  const ids = [...new Set([...imdbIds].filter(id => imdbNumber(id) != null).map(id => String(id).split(':')[0]))];
-  const found = new Set();
-  let next = 0;
-  await Promise.all(Array.from({ length: Math.max(1, workers) }, async () => {
-    while (next < ids.length) {
-      const id = ids[next++];
-      const number = imdbNumber(id);
-      let state = null;                       // true, false, or null for "could not tell"
-      try {
-        const res = await fetchImpl(titledPosterUrl(id), { method: 'HEAD' });
-        if (res.status === 200) state = true;
-        else if (res.status === 404) state = false;
-      } catch { /* could not tell */ }
-      if (state === true || (state === null && previous.has(number))) found.add(number);
+  const checked = await checkTitledPosters(imdbIdsOf(imdbIds), fetchImpl, workers);
+  const found = [];
+  for (const [number, state] of checked) {
+    if (state === true || (state === null && previous.has(number))) found.push(number);
+  }
+  return found.sort((a, b) => a - b);
+}
+
+// ----- shows the rows build never sees -----
+//
+// The daily check covers the addon's own rows. A user's AniList lists hold
+// other shows too (older ones, niche ones). Those are checked by the worker
+// the first time a list row asks for them, a few at a time, and remembered.
+
+const EXTRA_KEY = 'posters:extra';
+const EXTRA_CHECKS_PER_REQUEST = 30;      // a worker request may make 50 outside calls in all
+const RECHECK_MISSING_AFTER_DAYS = 7;
+
+const today = (now = Date.now()) => Math.floor(now / 86400000);
+
+/**
+ * The titled-poster set for a page of list cards: what the rows build knows,
+ * plus what was learned here.
+ *
+ * @param {object} kv            a KV namespace (API_CACHE)
+ * @param {Array} metas          the cards about to be returned
+ * @param {Set<number>} known    from the rows file
+ * @returns {Promise<Set<number>>}
+ */
+export async function titledForCards(kv, metas, known = new Set(), { fetchImpl = fetch, now = Date.now() } = {}) {
+  const wanted = imdbIdsOf((metas || []).map(m => m?.id)).filter(id => !known.has(imdbNumber(id)));
+  if (wanted.length === 0 || !kv) return known;
+
+  let extra = null;
+  try { extra = await kv.get(EXTRA_KEY, 'json'); } catch { /* read again next time */ }
+  const yes = new Set(extra?.yes || []);
+  const no = { ...(extra?.no || {}) };
+
+  const day = today(now);
+  const unknown = wanted.filter(id => {
+    const n = imdbNumber(id);
+    if (yes.has(n)) return false;
+    return no[n] == null || day - no[n] >= RECHECK_MISSING_AFTER_DAYS;
+  }).slice(0, EXTRA_CHECKS_PER_REQUEST);
+
+  if (unknown.length > 0) {
+    const checked = await checkTitledPosters(unknown, fetchImpl, 6);
+    let changed = false;
+    for (const [n, state] of checked) {
+      if (state === true) { yes.add(n); delete no[n]; changed = true; }
+      else if (state === false) { no[n] = day; changed = true; }
     }
-  }));
-  return [...found].sort((a, b) => a - b);
+    if (changed) {
+      try { await kv.put(EXTRA_KEY, JSON.stringify({ yes: [...yes].sort((a, b) => a - b), no })); } catch { /* learned again next time */ }
+    }
+  }
+
+  return yes.size === 0 ? known : new Set([...known, ...yes]);
 }

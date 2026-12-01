@@ -30,7 +30,7 @@ import { readLists, metasForCatalog } from '../lib/lists.js';
 import { stremioIdForAnilist, findByImdb } from '../lib/idmap.js';
 import { pickFilm, pageFits, dropShared } from '../../scripts/film-match.mjs';
 import { buildFallbackMeta, parseMetaId } from '../lib/meta.js';
-import { withTitledPosters, findTitledPosters, cleanPrefs, prefsOf, imdbNumber, titledPosterUrl } from '../lib/posters.js';
+import { withTitledPosters, findTitledPosters, titledForCards, cleanPrefs, prefsOf, imdbNumber, titledPosterUrl } from '../lib/posters.js';
 
 const tv = (id, episodes, title, sequel, extra = {}) => ({
   id, idMal: null, format: 'TV', episodes, status: episodes ? 'FINISHED' : 'RELEASING',
@@ -849,6 +849,45 @@ await test('the daily check: a poster that exists is listed, a missing one is no
   assert.deepEqual(found, [1, 3, 5], '1 exists; 3 and 5 could not be checked and were listed before; 2 is gone; 4 was never known');
   assert.equal(asked.length, 5, 'each id is asked once, and only IMDb ids');
   assert.ok(asked.every(a => a.startsWith('HEAD ')), 'only the headers are fetched, not the images');
+});
+
+await test('a show on the user\'s list that no row has: its poster is looked up once and remembered', async () => {
+  const kv = new FakeKV();
+  let asked = 0;
+  const host = async url => {
+    asked++;
+    if (url.includes('tt0000011')) return new Response(null, { status: 200 });   // an older show, has a poster
+    if (url.includes('tt0000012')) return new Response(null, { status: 404 });   // has none
+    throw new Error('network down');                                              // tt0000013: no answer
+  };
+  const cards = [
+    { id: 'tt0000010', poster: 'a' },   // already known from the rows build
+    { id: 'tt0000011', poster: 'b' },
+    { id: 'tt0000012', poster: 'c' },
+    { id: 'tt0000013', poster: 'd' },
+    { id: 'kitsu:5', poster: 'e' },
+  ];
+  const known = new Set([10]);
+  const day = 20000 * 86400000;
+
+  const first = await titledForCards(kv, cards, known, { fetchImpl: host, now: day });
+  assert.deepEqual([...first].sort((a, b) => a - b), [10, 11]);
+  assert.equal(asked, 3, 'only the three ids nothing was known about are asked');
+  assert.deepEqual(withTitledPosters(cards, first).map(c => c.poster.startsWith('https://images.metahub.space')), [true, true, false, false, false]);
+
+  // Next time: 11 is remembered as there, 12 as missing; only the unanswered one is asked again.
+  const second = await titledForCards(kv, cards, known, { fetchImpl: host, now: day + 3600000 });
+  assert.deepEqual([...second].sort((a, b) => a - b), [10, 11]);
+  assert.equal(asked, 4);
+
+  // A week on, the missing one gets another look: a poster may have been added since.
+  await titledForCards(kv, cards, known, { fetchImpl: host, now: day + 8 * 86400000 });
+  assert.equal(asked, 6);
+
+  // Nothing new to learn costs nothing: no storage read, no outside call.
+  const reads = kv.map.size;
+  assert.equal(await titledForCards(kv, [{ id: 'tt0000010' }], known, { fetchImpl: host }), known);
+  assert.equal(kv.map.size, reads);
 });
 
 console.log('\nsettings page');
