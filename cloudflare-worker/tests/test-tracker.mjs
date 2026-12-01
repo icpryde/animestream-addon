@@ -30,7 +30,7 @@ import { readLists, metasForCatalog } from '../lib/lists.js';
 import { stremioIdForAnilist, findByImdb } from '../lib/idmap.js';
 import { pickFilm, pageFits, dropShared } from '../../scripts/film-match.mjs';
 import { buildFallbackMeta, parseMetaId, trailerOf, withCardTrailers, cinemetaPageWithTrailer, cinemetaLookup } from '../lib/meta.js';
-import { withTitledPosters, findTitledPosters, titledForCards, cleanPrefs, prefsOf, imdbNumber, titledPosterUrl } from '../lib/posters.js';
+import { withTitledPosters, findTitledPosters, titledForCards, cleanPrefs, prefsOf, imdbNumber, titledPosterUrl, withLogos, findLogos, logosForCards, withBackdrops, findBackdrops, backdropsForCards } from '../lib/posters.js';
 
 const tv = (id, episodes, title, sequel, extra = {}) => ({
   id, idMal: null, format: 'TV', episodes, status: episodes ? 'FINISHED' : 'RELEASING',
@@ -938,6 +938,46 @@ await test('a show on the user\'s list that no row has: its poster is looked up 
   const reads = kv.map.size;
   assert.equal(await titledForCards(kv, [{ id: 'tt0000010' }], known, { fetchImpl: host }), known);
   assert.equal(kv.map.size, reads);
+});
+
+await test('cards carry what the highlighted card shows: the title as artwork, length, status, date, country', async () => {
+  // The logo: only for an IMDb id known to have one, and never over a card's own.
+  const cards = [{ id: 'tt39394153', name: 'Firefly Wedding' }, { id: 'tt2', name: 'No logo there' }, { id: 'tt3', name: 'Own', logo: 'https://own.example/l.png' }, { id: 'kitsu:1', name: 'No IMDb id' }];
+  const out = withLogos(cards, new Set([39394153, 3]));
+  assert.equal(out[0].logo, 'https://images.metahub.space/logo/medium/tt39394153/img');
+  assert.equal(out[1].logo, undefined);
+  assert.equal(out[2].logo, 'https://own.example/l.png');
+  assert.equal(out[3].logo, undefined);
+
+  // The daily check and the list lookup ask the logo address, and keep their own memory.
+  const asked = [];
+  const host = async url => { asked.push(url); return new Response(null, { status: url.includes('tt0000021') ? 200 : 404 }); };
+  assert.deepEqual(await findLogos(['tt0000021', 'tt0000022'], { fetchImpl: host }), [21]);
+  assert.ok(asked.every(u => u.includes('/logo/medium/')));
+  const kv = new FakeKV();
+  const learned = await logosForCards(kv, [{ id: 'tt0000021' }], new Set(), { fetchImpl: host });
+  assert.deepEqual([...learned], [21]);
+  assert.ok(kv.map.has('logos:extra') && !kv.map.has('posters:extra'), 'logos and posters are remembered separately');
+
+  // The backdrop: the wide art for the IMDb id replaces AniList's thin banner where one exists.
+  const wide = withBackdrops([{ id: 'tt39394153', background: 'https://anilist.example/banner.jpg' }, { id: 'tt2', background: 'https://anilist.example/b2.jpg' }], new Set([39394153]));
+  assert.equal(wide[0].background, 'https://images.metahub.space/background/medium/tt39394153/img');
+  assert.equal(wide[1].background, 'https://anilist.example/b2.jpg', 'no backdrop known: the banner stays');
+  assert.deepEqual(await findBackdrops(['tt0000021', 'tt0000022'], { fetchImpl: host }), [21]);
+  await backdropsForCards(kv, [{ id: 'tt0000021' }], new Set(), { fetchImpl: host });
+  assert.ok(kv.map.has('backdrops:extra'));
+  assert.ok(asked.some(u => u.includes('/background/medium/')));
+
+  // The details, from AniList, in the words the apps expect.
+  const entry = extra => ({ id: 987654321, format: 'TV', title: 'A Show', genres: ['Drama'], year: 2026, date: '2026-10-05', min: 23, country: 'JP', status: 'RELEASING', score: 76, image: 'p', ...extra });
+  const [airing] = Rows.rowMetas([entry()]);
+  assert.deepEqual({ runtime: airing.runtime, status: airing.status, released: airing.released, country: airing.country },
+    { runtime: '23 min', status: 'Continuing', released: '2026-10-05T00:00:00.000Z', country: 'Japan' });
+  assert.equal(Rows.rowMetas([entry({ id: 987654322, status: 'FINISHED' })])[0].status, 'Ended');
+  assert.equal(Rows.rowMetas([entry({ id: 987654323, status: 'NOT_YET_RELEASED', date: null, min: null })])[0].status, 'Planned');
+  const [film] = Rows.rowMetas([entry({ id: 987654324, format: 'MOVIE', status: 'FINISHED', min: 104 })]);
+  assert.deepEqual({ type: film.type, status: film.status, runtime: film.runtime }, { type: 'movie', status: 'Released', runtime: '104 min' });
+  assert.equal(Rows.rowMetas([entry({ id: 987654325, date: null, min: null, country: null })])[0].runtime, undefined, 'nothing is made up when AniList does not know');
 });
 
 console.log('\nsettings page');

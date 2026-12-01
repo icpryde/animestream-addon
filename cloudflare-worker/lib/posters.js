@@ -54,7 +54,7 @@ export function prefsOf(user) {
  * Ask the image host about each id once. Only the headers are fetched.
  * @returns {Promise<Map<number, boolean|null>>} true, false, or null for "could not tell"
  */
-async function checkTitledPosters(ids, fetchImpl, workers) {
+async function checkImages(ids, fetchImpl, workers, urlOf = titledPosterUrl) {
   const result = new Map();
   let next = 0;
   await Promise.all(Array.from({ length: Math.max(1, workers) }, async () => {
@@ -62,7 +62,7 @@ async function checkTitledPosters(ids, fetchImpl, workers) {
       const id = ids[next++];
       let state = null;
       try {
-        const res = await fetchImpl(titledPosterUrl(id), { method: 'HEAD' });
+        const res = await fetchImpl(urlOf(id), { method: 'HEAD' });
         if (res.status === 200) state = true;
         else if (res.status === 404) state = false;
       } catch { /* could not tell */ }
@@ -88,8 +88,8 @@ function imdbIdsOf(values) {
  * @param {Set<number>} [options.previous]  what the last build found
  * @returns {Promise<number[]>} IMDb numbers, sorted
  */
-export async function findTitledPosters(imdbIds, { fetchImpl = fetch, previous = new Set(), workers = 8 } = {}) {
-  const checked = await checkTitledPosters(imdbIdsOf(imdbIds), fetchImpl, workers);
+export async function findTitledPosters(imdbIds, { fetchImpl = fetch, previous = new Set(), workers = 8, urlOf = titledPosterUrl } = {}) {
+  const checked = await checkImages(imdbIdsOf(imdbIds), fetchImpl, workers, urlOf);
   const found = [];
   for (const [number, state] of checked) {
     if (state === true || (state === null && previous.has(number))) found.push(number);
@@ -104,7 +104,8 @@ export async function findTitledPosters(imdbIds, { fetchImpl = fetch, previous =
 // the first time a list row asks for them, a few at a time, and remembered.
 
 const EXTRA_KEY = 'posters:extra';
-const EXTRA_CHECKS_PER_REQUEST = 30;      // a worker request may make 50 outside calls in all
+const EXTRA_CHECKS_PER_REQUEST = 12;      // a worker request may make 50 outside calls in all,
+                                          // and a list row checks posters, logos and backdrops
 const RECHECK_MISSING_AFTER_DAYS = 7;
 
 const today = (now = Date.now()) => Math.floor(now / 86400000);
@@ -118,12 +119,12 @@ const today = (now = Date.now()) => Math.floor(now / 86400000);
  * @param {Set<number>} known    from the rows file
  * @returns {Promise<Set<number>>}
  */
-export async function titledForCards(kv, metas, known = new Set(), { fetchImpl = fetch, now = Date.now() } = {}) {
+export async function titledForCards(kv, metas, known = new Set(), { fetchImpl = fetch, now = Date.now(), key = EXTRA_KEY, urlOf = titledPosterUrl } = {}) {
   const wanted = imdbIdsOf((metas || []).map(m => m?.id)).filter(id => !known.has(imdbNumber(id)));
   if (wanted.length === 0 || !kv) return known;
 
   let extra = null;
-  try { extra = await kv.get(EXTRA_KEY, 'json'); } catch { /* read again next time */ }
+  try { extra = await kv.get(key, 'json'); } catch { /* read again next time */ }
   const yes = new Set(extra?.yes || []);
   const no = { ...(extra?.no || {}) };
 
@@ -135,16 +136,87 @@ export async function titledForCards(kv, metas, known = new Set(), { fetchImpl =
   }).slice(0, EXTRA_CHECKS_PER_REQUEST);
 
   if (unknown.length > 0) {
-    const checked = await checkTitledPosters(unknown, fetchImpl, 6);
+    const checked = await checkImages(unknown, fetchImpl, 6, urlOf);
     let changed = false;
     for (const [n, state] of checked) {
       if (state === true) { yes.add(n); delete no[n]; changed = true; }
       else if (state === false) { no[n] = day; changed = true; }
     }
     if (changed) {
-      try { await kv.put(EXTRA_KEY, JSON.stringify({ yes: [...yes].sort((a, b) => a - b), no })); } catch { /* learned again next time */ }
+      try { await kv.put(key, JSON.stringify({ yes: [...yes].sort((a, b) => a - b), no })); } catch { /* learned again next time */ }
     }
   }
 
   return yes.size === 0 ? known : new Set([...known, ...yes]);
+}
+
+// ----- the title as artwork -----
+//
+// The apps show a title's "clear logo" (its name as artwork) over the
+// backdrop of the highlighted card. Nuvio normally gets it by fetching the
+// title's page from Cinemeta while the card is highlighted, but only while
+// its "Prefer meta from external addon" setting is on; with it off, the card
+// has to carry the logo itself or the name is shown as plain text. Cinemeta's
+// own cards carry it, so this addon's do too. The same host and the same
+// daily check as the posters.
+
+const LOGO_BASE = 'https://images.metahub.space/logo/medium';
+const LOGO_EXTRA_KEY = 'logos:extra';
+
+export function logoUrl(id) {
+  return `${LOGO_BASE}/${String(id).split(':')[0]}/img`;
+}
+
+/** Give every card that has none the logo of its IMDb id, where one exists. */
+export function withLogos(metas, logos) {
+  if (!Array.isArray(metas) || !logos || logos.size === 0) return metas;
+  return metas.map(meta => {
+    if (!meta || meta.logo) return meta;
+    const number = imdbNumber(meta.id);
+    return number != null && logos.has(number) ? { ...meta, logo: logoUrl(meta.id) } : meta;
+  });
+}
+
+/** Which of these IMDb ids have a logo. Runs in the rows build, like findTitledPosters. */
+export function findLogos(imdbIds, options = {}) {
+  return findTitledPosters(imdbIds, { ...options, urlOf: logoUrl });
+}
+
+/** The logo set for a page of list cards: what the rows build knows, plus what was learned here. */
+export function logosForCards(kv, metas, known = new Set(), options = {}) {
+  return titledForCards(kv, metas, known, { ...options, key: LOGO_EXTRA_KEY, urlOf: logoUrl });
+}
+
+// ----- the backdrop -----
+//
+// The wide picture behind the highlighted card. AniList's "banner" is a thin
+// strip made for the top of a web page and looks poor stretched over a TV
+// screen; the backdrop that goes with a title's IMDb id is proper 16:9 art,
+// and is what the apps show when they fetch the page themselves. Cards use
+// it wherever one exists.
+
+const BACKDROP_BASE = 'https://images.metahub.space/background/medium';
+const BACKDROP_EXTRA_KEY = 'backdrops:extra';
+
+export function backdropUrl(id) {
+  return `${BACKDROP_BASE}/${String(id).split(':')[0]}/img`;
+}
+
+/** Use the IMDb id's backdrop on every card that has one. */
+export function withBackdrops(metas, backdrops) {
+  if (!Array.isArray(metas) || !backdrops || backdrops.size === 0) return metas;
+  return metas.map(meta => {
+    const number = imdbNumber(meta?.id);
+    return number != null && backdrops.has(number) ? { ...meta, background: backdropUrl(meta.id) } : meta;
+  });
+}
+
+/** Which of these IMDb ids have a backdrop. Runs in the rows build. */
+export function findBackdrops(imdbIds, options = {}) {
+  return findTitledPosters(imdbIds, { ...options, urlOf: backdropUrl });
+}
+
+/** The backdrop set for a page of list cards: what the rows build knows, plus what was learned here. */
+export function backdropsForCards(kv, metas, known = new Set(), options = {}) {
+  return titledForCards(kv, metas, known, { ...options, key: BACKDROP_EXTRA_KEY, urlOf: backdropUrl });
 }

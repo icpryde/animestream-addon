@@ -26,7 +26,7 @@
 
 import { mapInfo, resolveVideo, stremioIdForAnilist } from './lib/idmap.js';
 import { readLists, deleteLists, metasForCatalog, describeLists, watchingEntries } from './lib/lists.js';
-import { withTitledPosters, titledForCards, prefsOf, cleanPrefs, imdbNumber } from './lib/posters.js';
+import { withTitledPosters, titledForCards, withLogos, logosForCards, withBackdrops, backdropsForCards, prefsOf, cleanPrefs, imdbNumber } from './lib/posters.js';
 import { queueAdjustment, readAdjustments } from './lib/adjust.js';
 import { recordPlay, readQueue } from './lib/tracker.js';
 import { buildFallbackMeta, parseMetaId, trailerOf, withCardTrailers, cinemetaLookup } from './lib/meta.js';
@@ -48,7 +48,7 @@ const CACHE_TTL = 21600; // 6 hours cache for GitHub data (catalog is static, ra
 const CACHE_BUSTER = 'v17'; // Change this to bust cache after catalog updates (also names the KV catalog keys)
 // Folded into edge-cached responses only. Bump when a deploy changes what a
 // cached response says (manifest name, ids, page layout) without new data.
-const RESPONSE_CACHE_VERSION = 'r16';
+const RESPONSE_CACHE_VERSION = 'r18';
 // Part of the icon's address, so apps and browsers fetch a redrawn icon at once.
 const LOGO_VERSION = '2';
 const MANIFEST_CACHE_TTL = 3600; // 1 hour: a renamed or re-versioned addon shows up the same day
@@ -2291,6 +2291,16 @@ async function loadRows() {
     byImdb.get(number).push(entry);
   }
   Object.defineProperty(data, 'byImdb', { value: byImdb, enumerable: false });
+  // IMDb numbers that have a proper wide backdrop (lib/posters.js).
+  Object.defineProperty(data, 'backdropSet', {
+    value: new Set(Array.isArray(data.backdrops) ? data.backdrops : []),
+    enumerable: false,
+  });
+  // IMDb numbers whose title exists as artwork (lib/posters.js).
+  Object.defineProperty(data, 'logoSet', {
+    value: new Set(Array.isArray(data.logos) ? data.logos : []),
+    enumerable: false,
+  });
   // IMDb numbers that have a poster with the title on it (lib/posters.js).
   Object.defineProperty(data, 'titledSet', {
     value: new Set(Array.isArray(data.titled) ? data.titled : []),
@@ -3020,6 +3030,8 @@ export default {
         {
           const trailerRows = await loadRows();
           listMetas = withCardTrailers(listMetas, cardId => anilistTrailerFor(trailerRows, cardId));
+          listMetas = withLogos(listMetas, await logosForCards(env.API_CACHE, listMetas, trailerRows?.logoSet));
+          listMetas = withBackdrops(listMetas, await backdropsForCards(env.API_CACHE, listMetas, trailerRows?.backdropSet));
         }
         if (titledPosters) {
           // A list holds shows the rows build never checked; those are
@@ -3055,6 +3067,8 @@ export default {
         let ownMetas = rowMetas(ownRow.entries, { byId: ownRows.byId, showTitle: !!ownRow.showTitle })
           .slice(skipOwn, skipOwn + PAGE_SIZE);
         ownMetas = withCardTrailers(ownMetas, cardId => anilistTrailerFor(ownRows, cardId));
+        ownMetas = withLogos(ownMetas, ownRows.logoSet);
+        ownMetas = withBackdrops(ownMetas, ownRows.backdropSet);
         if (titledPosters) ownMetas = withTitledPosters(ownMetas, ownRows.titledSet);
         if (config.rpdbApiKey) ownMetas = ownMetas.map(meta => applyRpdbPoster(meta, config.rpdbApiKey));
         // An hour: these rows say things like "episode 9 in 2 days".

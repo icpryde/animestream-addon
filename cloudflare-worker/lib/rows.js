@@ -320,7 +320,27 @@ export function rowMetas(entries, { byId = null, showTitle = false, now = new Da
     };
     if (shown.year) meta.releaseInfo = String(shown.year);
     if (rating(shown)) meta.imdbRating = rating(shown);
+    // What Cinemeta's own cards carry too. Nuvio shows these for the
+    // highlighted card, and only fetches them itself while its "Prefer meta
+    // from external addon" setting is on.
+    if (shown.min) meta.runtime = `${shown.min} min`;
+    const status = cardStatus(entry, target.type);
+    if (status) meta.status = status;
+    if (shown.date) meta.released = `${shown.date}T00:00:00.000Z`;
+    if (COUNTRY_NAMES[shown.country]) meta.country = COUNTRY_NAMES[shown.country];
+    if (target.id.startsWith('tt')) meta.imdb_id = target.id;
     metas.push(meta);
   }
   return metas;
+}
+
+const COUNTRY_NAMES = { JP: 'Japan', CN: 'China', KR: 'South Korea', TW: 'Taiwan' };
+
+/** AniList's status in the words Cinemeta uses, which the apps turn into a badge. */
+function cardStatus(entry, type) {
+  if (entry.status === 'NOT_YET_RELEASED') return 'Planned';
+  if (type === 'movie') return entry.status === 'FINISHED' || entry.status === 'RELEASING' ? 'Released' : null;
+  if (entry.status === 'RELEASING') return 'Continuing';
+  if (entry.status === 'FINISHED') return 'Ended';
+  return null;
 }
