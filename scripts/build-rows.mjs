@@ -16,10 +16,12 @@
  * turns Cloudflare away.
  */
 
-import { writeFileSync } from 'node:fs';
+import { writeFileSync, readFileSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { slimMedia, seasonOf, shiftSeason, SERIES_FORMATS } from '../cloudflare-worker/lib/rows.js';
+import { stremioIdForAnilist } from '../cloudflare-worker/lib/idmap.js';
+import { findTitledPosters } from '../cloudflare-worker/lib/posters.js';
 
 const OUT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'data', 'rows.json');
 const PAUSE_MS = 2300;
@@ -129,5 +131,17 @@ if (series.length < 500 || films.length < 300) {
   throw new Error(`Only ${series.length} series and ${films.length} films: refusing to replace the file with so little`);
 }
 
-writeFileSync(OUT, JSON.stringify({ built: now.toISOString().slice(0, 10), series, films }));
+// Which of these have a poster with the title on it (lib/posters.js), for
+// installs that prefer those to AniList's cover art.
+let previousTitled = new Set();
+try {
+  if (existsSync(OUT)) previousTitled = new Set(JSON.parse(readFileSync(OUT, 'utf8')).titled || []);
+} catch { /* an unreadable old file just means nothing is known yet */ }
+const imdbIds = [...series, ...films]
+  .map(entry => stremioIdForAnilist(entry.id, entry.format).id)
+  .filter(id => id.startsWith('tt'));
+const titled = await findTitledPosters(imdbIds, { previous: previousTitled });
+console.log(`posters with a title: ${titled.length} of ${new Set(imdbIds).size} IMDb ids`);
+
+writeFileSync(OUT, JSON.stringify({ built: now.toISOString().slice(0, 10), titled, series, films }));
 console.log(`\n${series.length} series and ${films.length} films written to ${path.relative(process.cwd(), OUT)}`);

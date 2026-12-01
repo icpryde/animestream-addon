@@ -30,6 +30,7 @@ import { readLists, metasForCatalog } from '../lib/lists.js';
 import { stremioIdForAnilist, findByImdb } from '../lib/idmap.js';
 import { pickFilm, pageFits, dropShared } from '../../scripts/film-match.mjs';
 import { buildFallbackMeta, parseMetaId } from '../lib/meta.js';
+import { withTitledPosters, findTitledPosters, cleanPrefs, prefsOf, imdbNumber, titledPosterUrl } from '../lib/posters.js';
 
 const tv = (id, episodes, title, sequel, extra = {}) => ({
   id, idMal: null, format: 'TV', episodes, status: episodes ? 'FINISHED' : 'RELEASING',
@@ -804,6 +805,50 @@ await test('a film with no IMDb id still gets a trailer, a date and a length on 
   const vague = async () => new Response(JSON.stringify({ data: { attributes: { subtype: 'movie', canonicalTitle: 'Later', startDate: '2027-12-31', status: 'unreleased' } } }));
   const later = await buildFallbackMeta('kitsu:51146', { record: null, fetchImpl: vague });
   assert.deepEqual({ year: later.releaseInfo, day: later.released }, { year: '2027', day: undefined });
+});
+
+console.log('\nposters');
+
+await test('posters with titles: only cards whose IMDb id has one change, the rest keep their cover', async () => {
+  const cards = [
+    { id: 'tt11645760', name: 'Digimon Adventure:', poster: 'https://anilist.example/digimon.jpg' },
+    { id: 'tt99999999', name: 'No poster there', poster: 'https://anilist.example/none.jpg' },
+    { id: 'kitsu:48547', name: 'Not out yet', poster: 'https://anilist.example/later.jpg' },
+    { id: 'tt0388629:21', name: 'ONE PIECE', poster: 'https://anilist.example/op.jpg' },
+  ];
+  const titled = new Set([11645760, 388629]);
+  const out = withTitledPosters(cards, titled);
+  assert.equal(out[0].poster, 'https://images.metahub.space/poster/medium/tt11645760/img');
+  assert.equal(out[1].poster, 'https://anilist.example/none.jpg', 'an id with no titled poster would be a broken image');
+  assert.equal(out[2].poster, 'https://anilist.example/later.jpg', 'no IMDb id, no titled poster');
+  assert.equal(out[3].poster, 'https://images.metahub.space/poster/medium/tt0388629/img', 'a season hint on the id is not part of the poster address');
+  assert.equal(cards[0].poster, 'https://anilist.example/digimon.jpg', 'the cards handed in are not changed');
+  assert.deepEqual(withTitledPosters(cards, new Set()), cards, 'nothing known, nothing changes');
+  assert.equal(imdbNumber('anilist:5'), null);
+  assert.equal(titledPosterUrl('tt0388629:21'), 'https://images.metahub.space/poster/medium/tt0388629/img');
+
+  // What an install can save: one switch, off unless it says true.
+  assert.deepEqual(cleanPrefs({ titledPosters: true, somethingElse: 1 }), { titledPosters: true });
+  assert.deepEqual(cleanPrefs({ titledPosters: 'yes' }), { titledPosters: false });
+  assert.deepEqual(prefsOf(null), { titledPosters: false });
+  assert.deepEqual(prefsOf({ anilistUser: 'x', prefs: { titledPosters: true } }), { titledPosters: true });
+});
+
+await test('the daily check: a poster that exists is listed, a missing one is not, an unanswered check keeps yesterday\'s answer', async () => {
+  const asked = [];
+  const host = async (url, init) => {
+    asked.push(init.method + ' ' + url.split('/').at(-2));
+    if (url.includes('tt0000001')) return new Response(null, { status: 200 });
+    if (url.includes('tt0000002')) return new Response(null, { status: 404 });
+    if (url.includes('tt0000003')) return new Response(null, { status: 503 });
+    throw new Error('network down');
+  };
+  const found = await findTitledPosters(['tt0000001', 'tt0000002', 'tt0000003', 'tt0000004', 'tt0000005', 'tt0000001', 'kitsu:9'], {
+    fetchImpl: host, previous: new Set([3, 5]), workers: 2,
+  });
+  assert.deepEqual(found, [1, 3, 5], '1 exists; 3 and 5 could not be checked and were listed before; 2 is gone; 4 was never known');
+  assert.equal(asked.length, 5, 'each id is asked once, and only IMDb ids');
+  assert.ok(asked.every(a => a.startsWith('HEAD ')), 'only the headers are fetched, not the images');
 });
 
 console.log('\nsettings page');

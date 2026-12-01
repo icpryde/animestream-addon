@@ -26,6 +26,7 @@
 
 import { mapInfo, resolveVideo } from './lib/idmap.js';
 import { readLists, deleteLists, metasForCatalog, describeLists, watchingEntries } from './lib/lists.js';
+import { withTitledPosters, prefsOf, cleanPrefs } from './lib/posters.js';
 import { queueAdjustment, readAdjustments } from './lib/adjust.js';
 import { recordPlay, readQueue } from './lib/tracker.js';
 import { buildFallbackMeta, parseMetaId } from './lib/meta.js';
@@ -666,6 +667,9 @@ const CONFIGURE_HTML = `<!doctype html>
               <div class="help">Off: a show you start watching is added to Watching. On: shows that are not on any of your AniList lists are left alone.</div>
             </div>
           </div>
+          <div class="section-title" style="font-size:14px;margin:16px 0 8px">Posters</div>
+          <label><input id="titledPosters" type="checkbox" style="margin-right:8px" />Use posters with the title on them</label>
+          <div class="help">On: cards use the kind of poster your other rows have, with the title on it, wherever one exists. Off: AniList's cover art. This is saved with your login, so it changes on every device without installing the addon again. Rows already loaded in an app can take up to an hour to change.</div>
           <div class="section-title" style="font-size:14px;margin:16px 0 8px">Set episodes by hand</div>
           <div class="help" style="margin-bottom:8px">For what the apps cannot tell AniList: an episode watched somewhere else, "mark as watched" in the app, or one you started and did not finish. Changes reach AniList in about a minute. Taking a show back to 0 moves it to Planning.</div>
           <div id="watchingList" style="font-size:14px"></div>
@@ -1014,6 +1018,8 @@ const CONFIGURE_HTML = `<!doctype html>
     const trackingBox = $('#trackingBox');
     const watchDelayEl = $('#watchDelay');
     const onlyListedEl = $('#onlyListed');
+    const titledPostersEl = $('#titledPosters');
+    let savingPrefs = false;
     const activityEl = $('#activity');
     const activityRefresh = $('#activityRefresh');
     const watchingEl = $('#watchingList');
@@ -1227,6 +1233,8 @@ const CONFIGURE_HTML = `<!doctype html>
         const data = await res.json();
         if (data.connected) {
           account = data;
+          // Choices saved with the login. Left alone while one is being saved.
+          if (!savingPrefs) titledPostersEl.checked = !!(data.prefs && data.prefs.titledPosters);
           const hadLists = state.anilistLists && state.anilistLists.length > 0;
           // An empty answer while AniList is unreachable must not wipe the
           // list names this page already knows.
@@ -1339,6 +1347,24 @@ const CONFIGURE_HTML = `<!doctype html>
     onlyListedEl.checked = state.onlyListed === true;
     watchDelayEl.onchange = () => { state.watchDelay = parseInt(watchDelayEl.value, 10) || 0; persist(); rerender(); };
     onlyListedEl.onchange = () => { state.onlyListed = onlyListedEl.checked; persist(); rerender(); };
+    titledPostersEl.onchange = async () => {
+      if (!state.userId) return;
+      const wanted = titledPostersEl.checked;
+      savingPrefs = true;
+      try {
+        const res = await fetch('/api/prefs', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ key: state.userId, titledPosters: wanted })
+        });
+        if (!res.ok) throw new Error('refused');
+        showToast(wanted ? 'Posters with titles: on' : 'Posters with titles: off');
+      } catch {
+        titledPostersEl.checked = !wanted;
+        showToast('Could not save that. Try again.');
+      }
+      savingPrefs = false;
+    };
     activityRefresh.onclick = (e) => { e.preventDefault(); loadAccount(true); };
 
     // Old builds kept the AniList token in this browser; the server holds it now.
@@ -1782,6 +1808,18 @@ const POSTER_OVERRIDES = {
 };
 
 /**
+ * Does the install behind this catalog request want posters with titles?
+ * One read of the install's record (kept in memory for a minute).
+ */
+async function wantsTitledPosters(path, env) {
+  const match = path.match(/^\/([^\/]+)\/catalog\//);
+  if (!match) return false;
+  const uid = parseConfig(match[1]).userId;
+  if (!uid) return false;
+  return prefsOf(await getUserTokens(uid, env)).titledPosters;
+}
+
+/**
  * Apply RPDB rating posters when user has an API key
  * RPDB overlays ratings on posters - looks great in Stremio
  * @param {Object} meta - Formatted anime meta with poster
@@ -2215,6 +2253,11 @@ async function loadRows() {
 
   Object.defineProperty(data, 'byId', {
     value: new Map([...data.series, ...data.films].map(e => [e.id, e])),
+    enumerable: false,
+  });
+  // IMDb numbers that have a poster with the title on it (lib/posters.js).
+  Object.defineProperty(data, 'titledSet', {
+    value: new Set(Array.isArray(data.titled) ? data.titled : []),
     enumerable: false,
   });
   rowsMemo = { data, at: Date.now() };
@@ -2755,7 +2798,10 @@ export default {
 
     // Edge response cache — public GET routes serve straight from the colo
     // cache without invoking any data loading or rate-limit budget.
-    const cacheKey = request.method === 'GET' ? edgeResponseCacheKey(url.pathname) : null;
+    let cacheKey = request.method === 'GET' ? edgeResponseCacheKey(url.pathname) : null;
+    // Rows are cached for everybody at once, but which posters an install
+    // wants is saved with the install (lib/posters.js). Tell the two apart.
+    if (cacheKey && cacheKey.includes('/cat/') && await wantsTitledPosters(url.pathname, env)) cacheKey += '/titled';
     if (cacheKey) {
       const hit = await edgeResponseMatch(cacheKey);
       if (hit) return hit;
@@ -2869,6 +2915,7 @@ export default {
     if (catalogMatch) {
       const [, configStr, type, id, extraStr] = catalogMatch;
       const config = parseConfig(configStr);
+      const titledPosters = await wantsTitledPosters(path, env);
       
       // Parse extra parameters
       const extra = {};
@@ -2905,6 +2952,7 @@ export default {
         const allMetas = metasForCatalog(record, listName);
         const listSkip = parseInt(extra.skip) || 0;
         let listMetas = allMetas.slice(listSkip, listSkip + PAGE_SIZE);
+        if (titledPosters) listMetas = withTitledPosters(listMetas, (await loadRows())?.titledSet);
         if (config.rpdbApiKey) {
           listMetas = listMetas.map(meta => applyRpdbPoster(meta, config.rpdbApiKey));
         }
@@ -2932,6 +2980,7 @@ export default {
         const skipOwn = parseInt(extra.skip) || 0;
         let ownMetas = rowMetas(ownRow.entries, { byId: ownRows.byId, showTitle: !!ownRow.showTitle })
           .slice(skipOwn, skipOwn + PAGE_SIZE);
+        if (titledPosters) ownMetas = withTitledPosters(ownMetas, ownRows.titledSet);
         if (config.rpdbApiKey) ownMetas = ownMetas.map(meta => applyRpdbPoster(meta, config.rpdbApiKey));
         // An hour: these rows say things like "episode 9 in 2 days".
         return jsonResponse({ metas: ownMetas }, { maxAge: 3600, staleWhileRevalidate: 600 });
@@ -2985,6 +3034,7 @@ export default {
           }
         }
         
+        if (titledPosters) metas = withTitledPosters(metas, (await loadRows())?.titledSet);
         // Apply RPDB rating posters if user has API key
         if (config.rpdbApiKey) {
           metas = metas.map(meta => applyRpdbPoster(meta, config.rpdbApiKey));
@@ -3077,9 +3127,11 @@ export default {
       // Logging in again with the same account keeps the key, so the addon
       // does not have to be reinstalled.
       let key = typeof body?.key === 'string' && /^k_[0-9a-f]{32}$/.test(body.key) ? body.key : '';
+      let keptPrefs = null;
       if (key) {
         const existing = await getUserTokens(key, env);
         if (!existing || existing.anilistUserId !== viewer.id) key = '';
+        else keptPrefs = prefsOf(existing);       // the install's own choices survive a new login
       }
       if (!key) key = newInstallKey();
 
@@ -3089,7 +3141,8 @@ export default {
         anilistUser: viewer.name.slice(0, 60),
         verified: false,
         loginExpired: false,
-        connectedAt: Date.now()
+        connectedAt: Date.now(),
+        ...(keptPrefs ? { prefs: keptPrefs } : {})
       }, env);
       if (!saved) return jsonResponse({ error: 'Could not store the login.' }, { status: 500 });
       await addAccount(env, key);
@@ -3123,6 +3176,7 @@ export default {
         verified: !!user.verified,
         loginExpired: !!user.loginExpired,
         loginExpiresAt: loginState(user).expiresAt,
+        prefs: prefsOf(user),
         lists: describeLists(record),
         listsFetchedAt: account?.lists_at || null,
         history,
@@ -3136,6 +3190,21 @@ export default {
         trigger: { on: dispatchConfigured(env), at: trigger?.at || null, status: trigger?.status || null },
         map: mapInfo()
       });
+    }
+
+    // Choices saved with the install - POST /api/prefs  { key, titledPosters }
+    // They apply on every device at once: nothing in the addon's address changes.
+    if (path === '/api/prefs' && request.method === 'POST') {
+      let body;
+      try { body = await request.json(); } catch { return jsonResponse({ error: 'Bad request' }, { status: 400 }); }
+      const key = String(body?.key || '');
+      if (!/^k_[0-9a-f]{32}$/.test(key)) return jsonResponse({ error: 'Bad request' }, { status: 400 });
+      const user = await getUserTokens(key, env);
+      if (!user?.anilistUserId) return jsonResponse({ error: 'Not connected' }, { status: 404 });
+      const prefs = cleanPrefs({ ...prefsOf(user), ...body });
+      const saved = await saveUserTokens(key, { ...user, prefs }, env);
+      if (!saved) return jsonResponse({ error: 'Could not save' }, { status: 503 });
+      return jsonResponse({ ok: true, prefs });
     }
 
     // Set an episode count by hand - POST /api/adjust  { key, mediaId, target }

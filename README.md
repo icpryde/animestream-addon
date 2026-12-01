@@ -46,6 +46,11 @@ split in two:
 - **Two refresh jobs** keep the data current: `daily-rows.yml` rebuilds the
   rows from AniList every day, and `weekly-update.yml` refreshes the search
   index and the season matching table, runs the tests, and redeploys.
+- **Posters with titles** are a switch on the settings page. The rows use
+  AniList's cover art; with the switch on, a card whose IMDb id has a poster
+  with the title on it uses that instead. The rows build checks daily which
+  ids do. The choice is saved with the login (`POST /api/prefs`), not in the
+  addon's address, so it applies everywhere without reinstalling.
 - **Films open by IMDb id** wherever one exists, because that is what makes
   Stremio and Nuvio show their full page (cast, trailers, more like this).
   The id table the addon starts from knows about two films in three;
