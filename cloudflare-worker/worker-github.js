@@ -48,7 +48,7 @@ const CACHE_TTL = 21600; // 6 hours cache for GitHub data (catalog is static, ra
 const CACHE_BUSTER = 'v17'; // Change this to bust cache after catalog updates (also names the KV catalog keys)
 // Folded into edge-cached responses only. Bump when a deploy changes what a
 // cached response says (manifest name, ids, page layout) without new data.
-const RESPONSE_CACHE_VERSION = 'r13';
+const RESPONSE_CACHE_VERSION = 'r14';
 // Part of the icon's address, so apps and browsers fetch a redrawn icon at once.
 const LOGO_VERSION = '2';
 const MANIFEST_CACHE_TTL = 3600; // 1 hour: a renamed or re-versioned addon shows up the same day
@@ -2800,14 +2800,17 @@ export default {
     // cache without invoking any data loading or rate-limit budget.
     let cacheKey = request.method === 'GET' ? edgeResponseCacheKey(url.pathname) : null;
     // Rows are cached for everybody at once, but which posters an install
-    // wants is saved with the install (lib/posters.js). Tell the two apart.
-    if (cacheKey && cacheKey.includes('/cat/') && await wantsTitledPosters(url.pathname, env)) cacheKey += '/titled';
+    // wants is saved with the install (lib/posters.js). It is read once here
+    // and handed on, so the answer that gets cached is always the kind its
+    // cache key says it is.
+    const titledPosters = await wantsTitledPosters(url.pathname, env);
+    if (cacheKey && cacheKey.includes('/cat/') && titledPosters) cacheKey += '/titled';
     if (cacheKey) {
       const hit = await edgeResponseMatch(cacheKey);
       if (hit) return hit;
     }
 
-    const response = await this._dispatch(request, env, ctx, url);
+    const response = await this._dispatch(request, env, ctx, url, { titledPosters });
 
     if (cacheKey && response.status === 200) {
       edgeResponsePut(cacheKey, response);
@@ -2815,7 +2818,7 @@ export default {
     return response;
   },
 
-  async _dispatch(request, env, ctx, url) {
+  async _dispatch(request, env, ctx, url, { titledPosters = false } = {}) {
     const path = url.pathname;
 
     // Lazy catalog loader — meta requests served from title buckets and all
@@ -2915,7 +2918,6 @@ export default {
     if (catalogMatch) {
       const [, configStr, type, id, extraStr] = catalogMatch;
       const config = parseConfig(configStr);
-      const titledPosters = await wantsTitledPosters(path, env);
       
       // Parse extra parameters
       const extra = {};
