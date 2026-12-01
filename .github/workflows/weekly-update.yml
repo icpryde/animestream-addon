@@ -43,8 +43,9 @@ jobs:
         with:
           node-version: 22
 
-      - name: Install the Cloudflare tool
-        run: npm install --no-save --no-audit --no-fund wrangler@4
+      # Both in one command: a second "npm install --no-save" would remove the first.
+      - name: Install the Cloudflare tool and the image library
+        run: npm install --no-save --no-audit --no-fund wrangler@4 sharp
 
       # Each refresh can fail on its own (a source being down) without
       # stopping the others: what did work is still published.
@@ -56,6 +57,18 @@ jobs:
       - name: Put the rows back if their refresh failed part-way
         if: steps.rows.outcome == 'failure'
         run: git checkout -- data/rows.json
+
+      # After the rows: it reads their list of logos and adds its own list to them.
+      - name: Make lighter copies of the title logos that are too dark to read
+        id: logos
+        continue-on-error: true
+        run: node scripts/build-logos.mjs
+
+      - name: Put the logos back if that failed part-way
+        if: steps.logos.outcome == 'failure'
+        run: |
+          git checkout -- data/logo-fixes.json data/logos
+          git clean -fdq data/logos
 
       - name: Refresh the catalog (this season, airing status)
         id: catalog
@@ -94,7 +107,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/rows.json data/catalog.json data/catalog.json.gz data/filter-options.json data/film-ids.json cloudflare-worker/lib/anime-map.json
+          git add data/rows.json data/catalog.json data/catalog.json.gz data/filter-options.json data/film-ids.json data/logo-fixes.json data/logos cloudflare-worker/lib/anime-map.json
           git diff --staged --quiet || git commit -m "Weekly refresh: $(date -u '+%Y-%m-%d')"
           git push
 
@@ -106,7 +119,7 @@ jobs:
         run: npx wrangler deploy
 
       - name: Say so if a refresh was skipped
-        if: steps.rows.outcome == 'failure' || steps.catalog.outcome == 'failure' || steps.films.outcome == 'failure' || steps.map.outcome == 'failure'
+        if: steps.rows.outcome == 'failure' || steps.logos.outcome == 'failure' || steps.catalog.outcome == 'failure' || steps.films.outcome == 'failure' || steps.map.outcome == 'failure'
         run: |
-          echo "rows refresh: ${{ steps.rows.outcome }}, catalog refresh: ${{ steps.catalog.outcome }}, film id lookup: ${{ steps.films.outcome }}, matching table refresh: ${{ steps.map.outcome }}"
+          echo "rows refresh: ${{ steps.rows.outcome }}, lighter logos: ${{ steps.logos.outcome }}, catalog refresh: ${{ steps.catalog.outcome }}, film id lookup: ${{ steps.films.outcome }}, matching table refresh: ${{ steps.map.outcome }}"
           exit 1

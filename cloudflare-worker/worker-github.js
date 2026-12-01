@@ -26,7 +26,7 @@
 
 import { mapInfo, resolveVideo, stremioIdForAnilist } from './lib/idmap.js';
 import { readLists, deleteLists, metasForCatalog, describeLists, watchingEntries } from './lib/lists.js';
-import { withTitledPosters, titledForCards, withLogos, logosForCards, withBackdrops, backdropsForCards, prefsOf, cleanPrefs, imdbNumber } from './lib/posters.js';
+import { withTitledPosters, titledForCards, withLogos, logosForCards, lightLogoUrl, withBackdrops, backdropsForCards, prefsOf, cleanPrefs, imdbNumber } from './lib/posters.js';
 import { queueAdjustment, readAdjustments } from './lib/adjust.js';
 import { recordPlay, readQueue } from './lib/tracker.js';
 import { buildFallbackMeta, parseMetaId, trailerOf, withCardTrailers, cinemetaLookup } from './lib/meta.js';
@@ -48,7 +48,7 @@ const CACHE_TTL = 21600; // 6 hours cache for GitHub data (catalog is static, ra
 const CACHE_BUSTER = 'v17'; // Change this to bust cache after catalog updates (also names the KV catalog keys)
 // Folded into edge-cached responses only. Bump when a deploy changes what a
 // cached response says (manifest name, ids, page layout) without new data.
-const RESPONSE_CACHE_VERSION = 'r18';
+const RESPONSE_CACHE_VERSION = 'r19';
 // Part of the icon's address, so apps and browsers fetch a redrawn icon at once.
 const LOGO_VERSION = '2';
 const MANIFEST_CACHE_TTL = 3600; // 1 hour: a renamed or re-versioned addon shows up the same day
@@ -2301,6 +2301,12 @@ async function loadRows() {
     value: new Set(Array.isArray(data.logos) ? data.logos : []),
     enumerable: false,
   });
+  // IMDb numbers whose logo is too dark to read and has a lighter copy
+  // (scripts/build-logos.mjs, lib/posters.js).
+  Object.defineProperty(data, 'lightSet', {
+    value: new Set(Array.isArray(data.light) ? data.light : []),
+    enumerable: false,
+  });
   // IMDb numbers that have a poster with the title on it (lib/posters.js).
   Object.defineProperty(data, 'titledSet', {
     value: new Set(Array.isArray(data.titled) ? data.titled : []),
@@ -2771,10 +2777,13 @@ async function handleMeta(type, id, getCatalog, getListRecord = null) {
   // the long tail of non-anime requests still costs nothing.
   const imdb = imdbNumber(baseId);
   if (imdb != null && !METADATA_OVERRIDES[baseId]) {
-    const behind = (await loadRows())?.byImdb.get(imdb) || null;
+    const knownRows = await loadRows();
+    const behind = knownRows?.byImdb.get(imdb) || null;
     if (anime || behind) {
       const isFilm = type === 'movie' || (behind ? behind.every(e => e.format === 'MOVIE') : false);
-      const found = await cinemetaLookup(baseId, isFilm ? 'movie' : 'series', behind);
+      // A logo too dark to read is swapped for its lighter copy on the page too.
+      const logo = knownRows?.lightSet.has(imdb) ? lightLogoUrl(imdb, knownRows.lightV) : null;
+      const found = await cinemetaLookup(baseId, isFilm ? 'movie' : 'series', behind, { logo });
       if (found.page) return { meta: found.page };
       if (found.exists) return { meta: null };
       // Cinemeta has no page for it: build one below from what is known.
@@ -3030,7 +3039,7 @@ export default {
         {
           const trailerRows = await loadRows();
           listMetas = withCardTrailers(listMetas, cardId => anilistTrailerFor(trailerRows, cardId));
-          listMetas = withLogos(listMetas, await logosForCards(env.API_CACHE, listMetas, trailerRows?.logoSet));
+          listMetas = withLogos(listMetas, await logosForCards(env.API_CACHE, listMetas, trailerRows?.logoSet), trailerRows?.lightSet, trailerRows?.lightV);
           listMetas = withBackdrops(listMetas, await backdropsForCards(env.API_CACHE, listMetas, trailerRows?.backdropSet));
         }
         if (titledPosters) {
@@ -3067,7 +3076,7 @@ export default {
         let ownMetas = rowMetas(ownRow.entries, { byId: ownRows.byId, showTitle: !!ownRow.showTitle })
           .slice(skipOwn, skipOwn + PAGE_SIZE);
         ownMetas = withCardTrailers(ownMetas, cardId => anilistTrailerFor(ownRows, cardId));
-        ownMetas = withLogos(ownMetas, ownRows.logoSet);
+        ownMetas = withLogos(ownMetas, ownRows.logoSet, ownRows.lightSet, ownRows.lightV);
         ownMetas = withBackdrops(ownMetas, ownRows.backdropSet);
         if (titledPosters) ownMetas = withTitledPosters(ownMetas, ownRows.titledSet);
         if (config.rpdbApiKey) ownMetas = ownMetas.map(meta => applyRpdbPoster(meta, config.rpdbApiKey));

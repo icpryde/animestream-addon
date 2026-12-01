@@ -167,13 +167,42 @@ export function logoUrl(id) {
   return `${LOGO_BASE}/${String(id).split(':')[0]}/img`;
 }
 
-/** Give every card that has none the logo of its IMDb id, where one exists. */
-export function withLogos(metas, logos) {
-  if (!Array.isArray(metas) || !logos || logos.size === 0) return metas;
+// Some logos are black or near-black lettering made for a white poster, and
+// all but vanish on the dark side of the card. scripts/build-logos.mjs saves a
+// lighter copy of those in the repository (data/logos/), and the rows file
+// lists which titles have one ("light"). Those cards and pages get the copy.
+const LIGHT_LOGO_BASE = 'https://raw.githubusercontent.com/icpryde/animestream-addon/personal/data/logos';
+
+/**
+ * Where the lighter copy of a title's logo lives.
+ * @param {number} number   the IMDb number
+ * @param {number} version  from the rows file; in the address so the apps
+ *                          fetch the copies afresh when they are remade
+ */
+export function lightLogoUrl(number, version = 1) {
+  return `${LIGHT_LOGO_BASE}/tt${String(number).padStart(7, '0')}.png?v=${version}`;
+}
+
+/**
+ * Give every card that has none the logo of its IMDb id, where one exists:
+ * the lighter copy where the logo is too dark to read, the original otherwise.
+ *
+ * @param {Array} metas
+ * @param {Set<number>} logos            IMDb numbers known to have a logo
+ * @param {Set<number>} [light]          those with a lighter copy
+ * @param {number} [lightVersion]
+ */
+export function withLogos(metas, logos, light = null, lightVersion = 1) {
+  if (!Array.isArray(metas)) return metas;
+  const anyLogo = logos && logos.size > 0;
+  const anyLight = light && light.size > 0;
+  if (!anyLogo && !anyLight) return metas;
   return metas.map(meta => {
     if (!meta || meta.logo) return meta;
     const number = imdbNumber(meta.id);
-    return number != null && logos.has(number) ? { ...meta, logo: logoUrl(meta.id) } : meta;
+    if (number == null) return meta;
+    if (anyLight && light.has(number)) return { ...meta, logo: lightLogoUrl(number, lightVersion) };
+    return anyLogo && logos.has(number) ? { ...meta, logo: logoUrl(meta.id) } : meta;
   });
 }
 

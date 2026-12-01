@@ -131,7 +131,7 @@ export function withCardTrailers(metas, find) {
  * @param {Array}  entries    the AniList entries behind this IMDb id
  * @returns {Promise<{ exists: boolean, page: object|null }>}
  */
-export async function cinemetaLookup(imdbId, type, entries, { fetchImpl = fetch } = {}) {
+export async function cinemetaLookup(imdbId, type, entries, { fetchImpl = fetch, logo = null } = {}) {
   let meta = null;
   try {
     const kind = type === 'movie' ? 'movie' : 'series';
@@ -143,8 +143,11 @@ export async function cinemetaLookup(imdbId, type, entries, { fetchImpl = fetch 
   if (!meta?.id || !meta.name) return { exists: false, page: null };
 
   const youtubeId = trailerOf(entries);
-  if (!youtubeId || meta.trailers?.length || meta.trailerStreams?.length) return { exists: true, page: null };
-  addTrailer(meta, youtubeId);
+  const addsTrailer = !!youtubeId && !meta.trailers?.length && !meta.trailerStreams?.length;
+  // `logo` is the lighter copy of a logo too dark to read (lib/posters.js).
+  if (!addsTrailer && !logo) return { exists: true, page: null };
+  if (addsTrailer) addTrailer(meta, youtubeId);
+  if (logo) meta.logo = logo;
   return { exists: true, page: meta };
 }
 

@@ -156,5 +156,15 @@ console.log(`title logos: ${logos.length} of ${new Set(imdbIds).size} IMDb ids`)
 const backdrops = await findBackdrops(imdbIds, { previous: previousBackdrops });
 console.log(`backdrops: ${backdrops.length} of ${new Set(imdbIds).size} IMDb ids`);
 
-writeFileSync(OUT, JSON.stringify({ built: now.toISOString().slice(0, 10), titled, logos, backdrops, series, films }));
+// The logos that are too dark to read have a lighter copy (scripts/build-logos.mjs).
+// That script runs weekly; this one runs daily and carries its list along.
+let light = [];
+let lightV = 1;
+try {
+  const fixes = JSON.parse(readFileSync(path.join(path.dirname(OUT), 'logo-fixes.json'), 'utf8'));
+  light = Array.isArray(fixes.light) ? fixes.light : [];
+  lightV = fixes.version || 1;
+} catch { /* no list yet: every card keeps the original logo */ }
+
+writeFileSync(OUT, JSON.stringify({ built: now.toISOString().slice(0, 10), titled, logos, backdrops, light, lightV, series, films }));
 console.log(`\n${series.length} series and ${films.length} films written to ${path.relative(process.cwd(), OUT)}`);

@@ -30,7 +30,8 @@ import { readLists, metasForCatalog } from '../lib/lists.js';
 import { stremioIdForAnilist, findByImdb } from '../lib/idmap.js';
 import { pickFilm, pageFits, dropShared } from '../../scripts/film-match.mjs';
 import { buildFallbackMeta, parseMetaId, trailerOf, withCardTrailers, cinemetaPageWithTrailer, cinemetaLookup } from '../lib/meta.js';
-import { withTitledPosters, findTitledPosters, titledForCards, cleanPrefs, prefsOf, imdbNumber, titledPosterUrl, withLogos, findLogos, logosForCards, withBackdrops, findBackdrops, backdropsForCards } from '../lib/posters.js';
+import { withTitledPosters, findTitledPosters, titledForCards, cleanPrefs, prefsOf, imdbNumber, titledPosterUrl, withLogos, findLogos, logosForCards, lightLogoUrl, withBackdrops, findBackdrops, backdropsForCards } from '../lib/posters.js';
+import { lightenLogo, liftedColour, luminance } from '../../scripts/logo-light.mjs';
 
 const tv = (id, episodes, title, sequel, extra = {}) => ({
   id, idMal: null, format: 'TV', episodes, status: episodes ? 'FINISHED' : 'RELEASING',
@@ -978,6 +979,84 @@ await test('cards carry what the highlighted card shows: the title as artwork, l
   const [film] = Rows.rowMetas([entry({ id: 987654324, format: 'MOVIE', status: 'FINISHED', min: 104 })]);
   assert.deepEqual({ type: film.type, status: film.status, runtime: film.runtime }, { type: 'movie', status: 'Released', runtime: '104 min' });
   assert.equal(Rows.rowMetas([entry({ id: 987654325, date: null, min: null, country: null })])[0].runtime, undefined, 'nothing is made up when AniList does not know');
+});
+
+await test('a logo too dark to read gets a lighter copy; one drawn to be read is left alone', async () => {
+  // A small canvas to draw test logos on: rectangles of one colour.
+  const W = 60, H = 20;
+  const canvas = () => new Uint8Array(W * H * 4);
+  const fill = (px, x0, y0, x1, y1, [r, g, b, a = 255]) => {
+    for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) { const o = (y * W + x) * 4; px[o] = r; px[o + 1] = g; px[o + 2] = b; px[o + 3] = a; }
+  };
+  const at = (px, x, y) => [...px.slice((y * W + x) * 4, (y * W + x) * 4 + 4)];
+
+  // Black lettering made for a white poster: every letter is lifted to near-white.
+  const black = canvas();
+  fill(black, 2, 2, 12, 18, [20, 20, 22]);
+  fill(black, 20, 2, 30, 18, [20, 20, 22]);
+  const lifted = lightenLogo(black, W, H).pixels;
+  assert.ok(lifted, 'a copy is made');
+  assert.ok(luminance(...at(lifted, 5, 5).slice(0, 3)) > 0.7, 'the letter is now light');
+  assert.equal(at(lifted, 5, 5)[3], 255, 'its shape is untouched');
+  assert.deepEqual(at(lifted, 15, 5), [0, 0, 0, 0], 'the empty space stays empty');
+
+  // Half dark words, half gold (Madoka Magica): only the dark words change.
+  const mixed = canvas();
+  fill(mixed, 2, 2, 20, 18, [60, 60, 60]);
+  fill(mixed, 30, 2, 58, 18, [212, 175, 55]);
+  const half = lightenLogo(mixed, W, H).pixels;
+  assert.ok(luminance(...at(half, 5, 5).slice(0, 3)) > 0.7);
+  assert.deepEqual(at(half, 40, 5), [212, 175, 55, 255], 'the gold is as it was');
+
+  // White letters on a black plate, or with a black outline: the dark is
+  // there to set the letters off. Nothing is changed.
+  const plate = canvas();
+  fill(plate, 2, 2, 58, 18, [0, 0, 0]);
+  fill(plate, 10, 6, 50, 14, [255, 255, 255]);
+  assert.equal(lightenLogo(plate, W, H).pixels, null);
+
+  // A vivid red is low in luminance but reads fine on black: left alone.
+  const red = canvas();
+  fill(red, 2, 2, 58, 18, [200, 20, 25]);
+  assert.equal(lightenLogo(red, W, H).pixels, null);
+
+  // A light logo with one small dark mark: not worth a copy.
+  const mark = canvas();
+  fill(mark, 2, 2, 50, 18, [240, 240, 240]);
+  fill(mark, 54, 8, 56, 10, [10, 10, 10]);
+  assert.equal(lightenLogo(mark, W, H).pixels, null);
+
+  // Half the dim area sits in a part that cannot be lifted (a dark letter with
+  // a light flower on it): the logo is left whole rather than half changed.
+  const partial = canvas();
+  fill(partial, 2, 2, 20, 18, [30, 30, 30]);
+  fill(partial, 30, 2, 58, 18, [30, 30, 30]);
+  fill(partial, 34, 6, 42, 12, [255, 200, 220]);
+  assert.equal(lightenLogo(partial, W, H).pixels, null);
+
+  // The colours: black and grey go near-white, a dark colour keeps its hue,
+  // and a near-black with a tint counts as black.
+  assert.ok(liftedColour(0, 0, 0).every(v => v >= 225));
+  assert.ok(liftedColour(21, 4, 4).every(v => v >= 220), 'a tinted near-black has no usable hue');
+  const [r, g, b] = liftedColour(90, 10, 20);
+  assert.ok(r > 220 && r > g + 60 && r > b + 60, 'a dark red becomes a bright red');
+  assert.ok(luminance(...liftedColour(10, 20, 110)) >= 0.2, 'a dark blue is brought up until it reads');
+
+  // The cards and the page: the copy where there is one, the original otherwise.
+  const cards = withLogos([{ id: 'tt14523706' }, { id: 'tt39394153' }, { id: 'tt3', logo: 'https://own.example/l.png' }], new Set([14523706, 39394153, 3]), new Set([14523706, 3]), 2);
+  assert.equal(cards[0].logo, lightLogoUrl(14523706, 2));
+  assert.match(cards[0].logo, /\/data\/logos\/tt14523706\.png\?v=2$/);
+  assert.equal(cards[1].logo, 'https://images.metahub.space/logo/medium/tt39394153/img');
+  assert.equal(cards[2].logo, 'https://own.example/l.png', "a card's own logo is never replaced");
+  assert.equal(lightLogoUrl(388629), lightLogoUrl(388629, 1));
+  assert.match(lightLogoUrl(388629), /tt0388629\.png/, 'short numbers are padded like IMDb ids');
+
+  const cinemeta = async () => new Response(JSON.stringify({ meta: { id: 'tt14523706', name: 'Madoka', logo: 'https://live.metahub.space/logo/medium/tt14523706/img', trailers: [{ source: 'abc', type: 'Trailer' }] } }));
+  const plain = await cinemetaLookup('tt14523706', 'movie', [], { fetchImpl: cinemeta });
+  assert.deepEqual(plain, { exists: true, page: null }, 'nothing to add: the app uses Cinemeta itself');
+  const swapped = await cinemetaLookup('tt14523706', 'movie', [], { fetchImpl: cinemeta, logo: lightLogoUrl(14523706) });
+  assert.equal(swapped.page.logo, lightLogoUrl(14523706), 'the page shows the lighter copy too');
+  assert.equal(swapped.page.trailers.length, 1, "and keeps Cinemeta's own trailer");
 });
 
 console.log('\nsettings page');

@@ -51,6 +51,15 @@ split in two:
   with the title on it uses that instead. The rows build checks daily which
   ids do. The choice is saved with the login (`POST /api/prefs`), not in the
   addon's address, so it applies everywhere without reinstalling.
+- **Title logos too dark to read** get a lighter copy. A card carries its
+  title as artwork (a logo) for the highlighted card, and some logos are
+  black lettering made for a white poster. `scripts/build-logos.mjs` checks
+  each logo once (weekly, for new ones), and where it is too dark saves a
+  lighter copy in `data/logos/`; those cards and pages use the copy. The
+  rules are in `scripts/logo-light.mjs` and lean towards leaving a logo
+  alone. An app only shows it where it takes the card's art from this addon:
+  in Nuvio that means this addon sits above Cinemeta in the addon list, or
+  "Prefer meta from external addon" is off.
 - **Films open by IMDb id** wherever one exists, because that is what makes
   Stremio and Nuvio show their full page (cast, trailers, more like this).
   The id table the addon starts from knows about two films in three;
