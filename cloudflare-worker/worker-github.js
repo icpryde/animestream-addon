@@ -29,7 +29,7 @@ import { readLists, deleteLists, metasForCatalog, describeLists, watchingEntries
 import { withTitledPosters, titledForCards, prefsOf, cleanPrefs, imdbNumber } from './lib/posters.js';
 import { queueAdjustment, readAdjustments } from './lib/adjust.js';
 import { recordPlay, readQueue } from './lib/tracker.js';
-import { buildFallbackMeta, parseMetaId, trailerOf, withCardTrailers, cinemetaPageWithTrailer } from './lib/meta.js';
+import { buildFallbackMeta, parseMetaId, trailerOf, withCardTrailers, cinemetaLookup } from './lib/meta.js';
 import { addAccount, removeAccount, getAccount, wantRefresh, noteListsRequested, readHistory, agentLastSeen, readDispatch } from './lib/db.js';
 import { requestSyncRun, dispatchConfigured } from './lib/dispatch.js';
 import { checkSyncAuth, buildWork, applyReport } from './lib/sync.js';
@@ -48,7 +48,7 @@ const CACHE_TTL = 21600; // 6 hours cache for GitHub data (catalog is static, ra
 const CACHE_BUSTER = 'v17'; // Change this to bust cache after catalog updates (also names the KV catalog keys)
 // Folded into edge-cached responses only. Bump when a deploy changes what a
 // cached response says (manifest name, ids, page layout) without new data.
-const RESPONSE_CACHE_VERSION = 'r15';
+const RESPONSE_CACHE_VERSION = 'r16';
 // Part of the icon's address, so apps and browsers fetch a redrawn icon at once.
 const LOGO_VERSION = '2';
 const MANIFEST_CACHE_TTL = 3600; // 1 hour: a renamed or re-versioned addon shows up the same day
@@ -2754,20 +2754,27 @@ async function handleMeta(type, id, getCatalog, getListRecord = null) {
   // KV or external APIs — Stremio sends meta requests for every title a user
   // browses (mostly non-anime), and enriching those generated ~100 KV
   // writes/min on the long tail.
+  // An IMDb id this addon knows (from its rows or its search index):
+  // Cinemeta's page is the page. The addon answers only to add the trailer
+  // Cinemeta lacks; where nothing is missing it answers "no page" and the
+  // app uses Cinemeta itself. Ids it does not know never get this far, so
+  // the long tail of non-anime requests still costs nothing.
+  const imdb = imdbNumber(baseId);
+  if (imdb != null && !METADATA_OVERRIDES[baseId]) {
+    const behind = (await loadRows())?.byImdb.get(imdb) || null;
+    if (anime || behind) {
+      const isFilm = type === 'movie' || (behind ? behind.every(e => e.format === 'MOVIE') : false);
+      const found = await cinemetaLookup(baseId, isFilm ? 'movie' : 'series', behind);
+      if (found.page) return { meta: found.page };
+      if (found.exists) return { meta: null };
+      // Cinemeta has no page for it: build one below from what is known.
+    }
+  }
+
   if (!anime) {
     // "Nothing known yet" for one of our own ids must not be cached: the
     // lists that describe it may arrive with the next sync.
     if (isFallbackId) return { meta: null, transient: true };
-    // A title from the addon's rows that Cinemeta lists no trailer for:
-    // answer with Cinemeta's own page plus AniList's trailer. Only ids the
-    // rows file knows get this far, so the long tail of non-anime requests
-    // still costs nothing.
-    const number = imdbNumber(baseId);
-    const behind = number != null ? (await loadRows())?.byImdb.get(number) : null;
-    if (behind) {
-      const page = await cinemetaPageWithTrailer(baseId, type, behind);
-      if (page) return { meta: page };
-    }
     console.log(`No anime found for meta: ${baseId}`);
     return { meta: null };
   }

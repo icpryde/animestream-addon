@@ -29,7 +29,7 @@ import * as Rows from '../lib/rows.js';
 import { readLists, metasForCatalog } from '../lib/lists.js';
 import { stremioIdForAnilist, findByImdb } from '../lib/idmap.js';
 import { pickFilm, pageFits, dropShared } from '../../scripts/film-match.mjs';
-import { buildFallbackMeta, parseMetaId, trailerOf, withCardTrailers, cinemetaPageWithTrailer } from '../lib/meta.js';
+import { buildFallbackMeta, parseMetaId, trailerOf, withCardTrailers, cinemetaPageWithTrailer, cinemetaLookup } from '../lib/meta.js';
 import { withTitledPosters, findTitledPosters, titledForCards, cleanPrefs, prefsOf, imdbNumber, titledPosterUrl } from '../lib/posters.js';
 
 const tv = (id, episodes, title, sequel, extra = {}) => ({
@@ -849,6 +849,12 @@ await test('AniList\'s trailer fills in where the apps\' own source has none: on
   assert.equal(await cinemetaPageWithTrailer('tt43650323', 'series', [{ id: 9, yt: null }], { fetchImpl: async () => { throw new Error('must not be asked'); } }), null);
   assert.equal(await cinemetaPageWithTrailer('tt43650323', 'series', seasons, { fetchImpl: async () => new Response('nope', { status: 404 }) }), null);
   assert.equal(await cinemetaPageWithTrailer('tt43650323', 'series', seasons, { fetchImpl: async () => { throw new Error('down'); } }), null);
+
+  // The three answers the addon chooses between for an IMDb id.
+  assert.deepEqual(Object.keys((await cinemetaLookup('tt43650323', 'series', seasons, { fetchImpl: cinemeta(bare) })).page).includes('trailerStreams'), true);
+  assert.deepEqual(await cinemetaLookup('tt43650323', 'series', seasons, { fetchImpl: cinemeta(withOwn) }), { exists: true, page: null }, 'Cinemeta has it all: stay out of the way');
+  assert.deepEqual(await cinemetaLookup('tt43650323', 'series', null, { fetchImpl: cinemeta(bare) }), { exists: true, page: null }, 'no AniList trailer either: still Cinemeta\'s page');
+  assert.deepEqual(await cinemetaLookup('tt43650323', 'series', seasons, { fetchImpl: async () => new Response('nope', { status: 404 }) }), { exists: false, page: null }, 'Cinemeta has no page: the addon may build one');
 });
 
 console.log('\nposters');

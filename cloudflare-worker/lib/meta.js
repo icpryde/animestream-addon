@@ -116,30 +116,42 @@ export function withCardTrailers(metas, find) {
 }
 
 /**
- * Cinemeta's page for an IMDb id with AniList's trailer added, for a title
- * Cinemeta lists no trailer for. Returns null when there is nothing to add
- * (no AniList trailer, Cinemeta already has one, or Cinemeta has no page):
- * the app then asks Cinemeta itself, exactly as before.
+ * Look an IMDb id up on Cinemeta and say what this addon should answer.
+ *
+ * For an IMDb id, Cinemeta's page is the page. This addon steps in only to
+ * add the trailer Cinemeta lacks:
+ *   page    Cinemeta's own page plus AniList's trailer  -> answer with it
+ *   exists  Cinemeta has a page and nothing is missing  -> answer "no page",
+ *           so the app uses Cinemeta itself, exactly as before
+ *   neither Cinemeta has no page (or did not answer)    -> the caller may
+ *           build a page from what it has
  *
  * @param {string} imdbId     'tt…'
  * @param {string} type       'series' | 'movie'
  * @param {Array}  entries    the AniList entries behind this IMDb id
+ * @returns {Promise<{ exists: boolean, page: object|null }>}
  */
-export async function cinemetaPageWithTrailer(imdbId, type, entries, { fetchImpl = fetch } = {}) {
-  const youtubeId = trailerOf(entries);
-  if (!youtubeId) return null;
+export async function cinemetaLookup(imdbId, type, entries, { fetchImpl = fetch } = {}) {
   let meta = null;
   try {
     const kind = type === 'movie' ? 'movie' : 'series';
     const res = await fetchImpl(`https://v3-cinemeta.strem.io/meta/${kind}/${imdbId}.json`, { headers: { Accept: 'application/json' } });
     if (res.ok) meta = (await res.json())?.meta || null;
   } catch {
-    return null;
+    return { exists: false, page: null };
   }
-  if (!meta?.id || !meta.name) return null;
-  if (meta.trailers?.length || meta.trailerStreams?.length) return null;
+  if (!meta?.id || !meta.name) return { exists: false, page: null };
+
+  const youtubeId = trailerOf(entries);
+  if (!youtubeId || meta.trailers?.length || meta.trailerStreams?.length) return { exists: true, page: null };
   addTrailer(meta, youtubeId);
-  return meta;
+  return { exists: true, page: meta };
+}
+
+/** Cinemeta's page with AniList's trailer added, or null when there is nothing to add. */
+export async function cinemetaPageWithTrailer(imdbId, type, entries, options = {}) {
+  if (!trailerOf(entries)) return null;
+  return (await cinemetaLookup(imdbId, type, entries, options)).page;
 }
 
 /** Fill what a page is still missing from the stored AniList data. */
