@@ -29,7 +29,7 @@ import * as Rows from '../lib/rows.js';
 import { readLists, metasForCatalog } from '../lib/lists.js';
 import { stremioIdForAnilist, findByImdb } from '../lib/idmap.js';
 import { pickFilm, pageFits, dropShared } from '../../scripts/film-match.mjs';
-import { buildFallbackMeta, parseMetaId } from '../lib/meta.js';
+import { buildFallbackMeta, parseMetaId, trailerOf, withCardTrailers, cinemetaPageWithTrailer } from '../lib/meta.js';
 import { withTitledPosters, findTitledPosters, titledForCards, cleanPrefs, prefsOf, imdbNumber, titledPosterUrl } from '../lib/posters.js';
 
 const tv = (id, episodes, title, sequel, extra = {}) => ({
@@ -805,6 +805,50 @@ await test('a film with no IMDb id still gets a trailer, a date and a length on 
   const vague = async () => new Response(JSON.stringify({ data: { attributes: { subtype: 'movie', canonicalTitle: 'Later', startDate: '2027-12-31', status: 'unreleased' } } }));
   const later = await buildFallbackMeta('kitsu:51146', { record: null, fetchImpl: vague });
   assert.deepEqual({ year: later.releaseInfo, day: later.released }, { year: '2027', day: undefined });
+});
+
+console.log('\ntrailers');
+
+await test('AniList\'s trailer fills in where the apps\' own source has none: on cards and on IMDb pages', async () => {
+  // The seasons behind one IMDb id: the newest season's trailer is the one shown.
+  const seasons = [
+    { id: 1, yt: 'firstSeason', date: '2022-04-09', year: 2022 },
+    { id: 2, yt: 'thirdSeason', date: '2026-10-03', year: 2026 },
+    { id: 3, yt: null, date: '2027-01-01', year: 2027 },
+  ];
+  assert.equal(trailerOf(seasons), 'thirdSeason');
+  assert.equal(trailerOf([{ id: 3, yt: null }]), null);
+  assert.equal(trailerOf(undefined), null);
+
+  // Cards: only those with no trailer of their own, and only when AniList has one.
+  const cards = [
+    { id: 'tt1', name: 'New show' },
+    { id: 'tt2', name: 'Has its own', trailerStreams: [{ title: 'x', ytId: 'own' }] },
+    { id: 'tt3', name: 'AniList has none' },
+  ];
+  const out = withCardTrailers(cards, id => (id === 'tt3' ? null : 'fromAniList'));
+  assert.deepEqual(out[0].trailerStreams, [{ title: 'New show', ytId: 'fromAniList' }]);
+  assert.deepEqual(out[0].trailers, [{ source: 'fromAniList', type: 'Trailer' }]);
+  assert.equal(out[1].trailerStreams[0].ytId, 'own');
+  assert.equal(out[2].trailerStreams, undefined);
+  assert.equal(cards[0].trailerStreams, undefined, 'the cards handed in are not changed');
+
+  // Pages: Cinemeta's page, untouched except for the trailer it lacks.
+  const cinemeta = page => async url => {
+    assert.match(url, /v3-cinemeta\.strem\.io\/meta\/series\/tt43650323\.json$/);
+    return new Response(JSON.stringify({ meta: page }));
+  };
+  const bare = { id: 'tt43650323', type: 'series', name: "I'm Dating a Dark Summoner", videos: [{ id: 'tt43650323:1:1' }], cast: ['A'] };
+  const page = await cinemetaPageWithTrailer('tt43650323', 'series', seasons, { fetchImpl: cinemeta(bare) });
+  assert.equal(page.trailerStreams[0].ytId, 'thirdSeason');
+  assert.deepEqual({ videos: page.videos.length, cast: page.cast }, { videos: 1, cast: ['A'] }, 'everything Cinemeta said is kept');
+
+  // Nothing to add: the app is left to ask Cinemeta itself.
+  const withOwn = { ...bare, trailers: [{ source: 'cinemetaHasOne', type: 'Trailer' }] };
+  assert.equal(await cinemetaPageWithTrailer('tt43650323', 'series', seasons, { fetchImpl: cinemeta(withOwn) }), null);
+  assert.equal(await cinemetaPageWithTrailer('tt43650323', 'series', [{ id: 9, yt: null }], { fetchImpl: async () => { throw new Error('must not be asked'); } }), null);
+  assert.equal(await cinemetaPageWithTrailer('tt43650323', 'series', seasons, { fetchImpl: async () => new Response('nope', { status: 404 }) }), null);
+  assert.equal(await cinemetaPageWithTrailer('tt43650323', 'series', seasons, { fetchImpl: async () => { throw new Error('down'); } }), null);
 });
 
 console.log('\nposters');

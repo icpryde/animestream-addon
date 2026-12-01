@@ -24,12 +24,12 @@
  * search and pages for the titles found through it.
  */
 
-import { mapInfo, resolveVideo } from './lib/idmap.js';
+import { mapInfo, resolveVideo, stremioIdForAnilist } from './lib/idmap.js';
 import { readLists, deleteLists, metasForCatalog, describeLists, watchingEntries } from './lib/lists.js';
-import { withTitledPosters, titledForCards, prefsOf, cleanPrefs } from './lib/posters.js';
+import { withTitledPosters, titledForCards, prefsOf, cleanPrefs, imdbNumber } from './lib/posters.js';
 import { queueAdjustment, readAdjustments } from './lib/adjust.js';
 import { recordPlay, readQueue } from './lib/tracker.js';
-import { buildFallbackMeta, parseMetaId } from './lib/meta.js';
+import { buildFallbackMeta, parseMetaId, trailerOf, withCardTrailers, cinemetaPageWithTrailer } from './lib/meta.js';
 import { addAccount, removeAccount, getAccount, wantRefresh, noteListsRequested, readHistory, agentLastSeen, readDispatch } from './lib/db.js';
 import { requestSyncRun, dispatchConfigured } from './lib/dispatch.js';
 import { checkSyncAuth, buildWork, applyReport } from './lib/sync.js';
@@ -48,7 +48,7 @@ const CACHE_TTL = 21600; // 6 hours cache for GitHub data (catalog is static, ra
 const CACHE_BUSTER = 'v17'; // Change this to bust cache after catalog updates (also names the KV catalog keys)
 // Folded into edge-cached responses only. Bump when a deploy changes what a
 // cached response says (manifest name, ids, page layout) without new data.
-const RESPONSE_CACHE_VERSION = 'r14';
+const RESPONSE_CACHE_VERSION = 'r15';
 // Part of the icon's address, so apps and browsers fetch a redrawn icon at once.
 const LOGO_VERSION = '2';
 const MANIFEST_CACHE_TTL = 3600; // 1 hour: a renamed or re-versioned addon shows up the same day
@@ -1808,6 +1808,18 @@ const POSTER_OVERRIDES = {
 };
 
 /**
+ * AniList's trailer for a card or page id, from the rows file: an IMDb id
+ * (every season behind it is considered) or one of the addon's own ids.
+ */
+function anilistTrailerFor(rows, id) {
+  if (!rows) return null;
+  const number = imdbNumber(id);
+  if (number != null) return trailerOf(rows.byImdb.get(number));
+  const parsed = parseMetaId(id);
+  return parsed?.anilist ? (rows.byId.get(parsed.anilist)?.yt || null) : null;
+}
+
+/**
  * Does the install behind this catalog request want posters with titles?
  * One read of the install's record (kept in memory for a minute).
  */
@@ -2255,6 +2267,16 @@ async function loadRows() {
     value: new Map([...data.series, ...data.films].map(e => [e.id, e])),
     enumerable: false,
   });
+  // The AniList entries behind each IMDb id (the seasons of a show share
+  // one), for the trailer that goes with a card or a page.
+  const byImdb = new Map();
+  for (const entry of [...data.series, ...data.films]) {
+    const number = imdbNumber(stremioIdForAnilist(entry.id, entry.format).id);
+    if (number == null) continue;
+    if (!byImdb.has(number)) byImdb.set(number, []);
+    byImdb.get(number).push(entry);
+  }
+  Object.defineProperty(data, 'byImdb', { value: byImdb, enumerable: false });
   // IMDb numbers that have a poster with the title on it (lib/posters.js).
   Object.defineProperty(data, 'titledSet', {
     value: new Set(Array.isArray(data.titled) ? data.titled : []),
@@ -2722,6 +2744,16 @@ async function handleMeta(type, id, getCatalog, getListRecord = null) {
     // "Nothing known yet" for one of our own ids must not be cached: the
     // lists that describe it may arrive with the next sync.
     if (isFallbackId) return { meta: null, transient: true };
+    // A title from the addon's rows that Cinemeta lists no trailer for:
+    // answer with Cinemeta's own page plus AniList's trailer. Only ids the
+    // rows file knows get this far, so the long tail of non-anime requests
+    // still costs nothing.
+    const number = imdbNumber(baseId);
+    const behind = number != null ? (await loadRows())?.byImdb.get(number) : null;
+    if (behind) {
+      const page = await cinemetaPageWithTrailer(baseId, type, behind);
+      if (page) return { meta: page };
+    }
     console.log(`No anime found for meta: ${baseId}`);
     return { meta: null };
   }
@@ -2777,6 +2809,11 @@ async function handleMeta(type, id, getCatalog, getListRecord = null) {
     videos: episodes,
     releaseInfo: anime.releaseInfo
   };
+  const trailer = anilistTrailerFor(await loadRows(), baseId);
+  if (trailer) {
+    meta.trailers = [{ source: trailer, type: 'Trailer' }];
+    meta.trailerStreams = [{ title: meta.name, ytId: trailer }];
+  }
 
   return { meta };
 }
@@ -2954,6 +2991,10 @@ export default {
         const allMetas = metasForCatalog(record, listName);
         const listSkip = parseInt(extra.skip) || 0;
         let listMetas = allMetas.slice(listSkip, listSkip + PAGE_SIZE);
+        {
+          const trailerRows = await loadRows();
+          listMetas = withCardTrailers(listMetas, cardId => anilistTrailerFor(trailerRows, cardId));
+        }
         if (titledPosters) {
           // A list holds shows the rows build never checked; those are
           // looked up here the first time and remembered.
@@ -2987,6 +3028,7 @@ export default {
         const skipOwn = parseInt(extra.skip) || 0;
         let ownMetas = rowMetas(ownRow.entries, { byId: ownRows.byId, showTitle: !!ownRow.showTitle })
           .slice(skipOwn, skipOwn + PAGE_SIZE);
+        ownMetas = withCardTrailers(ownMetas, cardId => anilistTrailerFor(ownRows, cardId));
         if (titledPosters) ownMetas = withTitledPosters(ownMetas, ownRows.titledSet);
         if (config.rpdbApiKey) ownMetas = ownMetas.map(meta => applyRpdbPoster(meta, config.rpdbApiKey));
         // An hour: these rows say things like "episode 9 in 2 days".

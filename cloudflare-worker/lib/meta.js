@@ -82,6 +82,66 @@ function addTrailer(meta, youtubeId) {
   meta.trailerStreams = [{ title: meta.name, ytId: youtubeId }];
 }
 
+/**
+ * AniList's trailer for a title, given every AniList entry it covers (the
+ * seasons of a show share one IMDb id): the newest entry's that has one.
+ */
+export function trailerOf(entries) {
+  const withTrailer = (entries || []).filter(e => e?.yt);
+  if (withTrailer.length === 0) return null;
+  const when = e => (e.date ? Date.parse(e.date) : Date.UTC(e.year || 0, 0, 1));
+  return [...withTrailer].sort((a, b) => when(b) - when(a))[0].yt;
+}
+
+/**
+ * Put AniList's trailer on catalog cards that have none of their own.
+ *
+ * Nuvio looks a trailer up on TMDB first and falls back to the one that
+ * comes with the card (home screen previews) or the page. New seasonal shows
+ * are often on TMDB without a trailer while AniList has one.
+ *
+ * @param {Array} metas                       cards as the catalog returns them
+ * @param {(id: string) => string|null} find  card id -> YouTube id
+ */
+export function withCardTrailers(metas, find) {
+  if (!Array.isArray(metas) || typeof find !== 'function') return metas;
+  return metas.map(meta => {
+    if (!meta?.id || meta.trailers?.length || meta.trailerStreams?.length) return meta;
+    const youtubeId = find(meta.id);
+    if (!youtubeId) return meta;
+    const card = { ...meta };
+    addTrailer(card, youtubeId);
+    return card;
+  });
+}
+
+/**
+ * Cinemeta's page for an IMDb id with AniList's trailer added, for a title
+ * Cinemeta lists no trailer for. Returns null when there is nothing to add
+ * (no AniList trailer, Cinemeta already has one, or Cinemeta has no page):
+ * the app then asks Cinemeta itself, exactly as before.
+ *
+ * @param {string} imdbId     'tt…'
+ * @param {string} type       'series' | 'movie'
+ * @param {Array}  entries    the AniList entries behind this IMDb id
+ */
+export async function cinemetaPageWithTrailer(imdbId, type, entries, { fetchImpl = fetch } = {}) {
+  const youtubeId = trailerOf(entries);
+  if (!youtubeId) return null;
+  let meta = null;
+  try {
+    const kind = type === 'movie' ? 'movie' : 'series';
+    const res = await fetchImpl(`https://v3-cinemeta.strem.io/meta/${kind}/${imdbId}.json`, { headers: { Accept: 'application/json' } });
+    if (res.ok) meta = (await res.json())?.meta || null;
+  } catch {
+    return null;
+  }
+  if (!meta?.id || !meta.name) return null;
+  if (meta.trailers?.length || meta.trailerStreams?.length) return null;
+  addTrailer(meta, youtubeId);
+  return meta;
+}
+
 /** Fill what a page is still missing from the stored AniList data. */
 function addStoredDetails(meta, entry) {
   if (!entry) return;
