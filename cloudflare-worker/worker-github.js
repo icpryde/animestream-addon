@@ -1824,11 +1824,25 @@ function anilistTrailerFor(rows, id) {
  * One read of the install's record (kept in memory for a minute).
  */
 async function wantsTitledPosters(path, env) {
-  const match = path.match(/^\/([^\/]+)\/catalog\//);
-  if (!match) return false;
-  const uid = parseConfig(match[1]).userId;
+  const uid = installKeyOfPath(path);
   if (!uid) return false;
   return prefsOf(await getUserTokens(uid, env)).titledPosters;
+}
+
+/** The install key in a catalog request's address, or '' when it has none. */
+function installKeyOfPath(path) {
+  const match = path.match(/^\/([^\/]+)\/catalog\//);
+  return match ? parseConfig(match[1]).userId : '';
+}
+
+// How long an app may keep a row that depends on an install's saved choices.
+const PERSONAL_ROW_MAX_AGE = 60;
+
+/** The same answer, with the app told to ask again after a minute. */
+function shortLivedForApp(response) {
+  const headers = new Headers(response.headers);
+  headers.set('Cache-Control', `private, max-age=${PERSONAL_ROW_MAX_AGE}`);
+  return new Response(response.body, { status: response.status, headers });
 }
 
 /**
@@ -2842,9 +2856,14 @@ export default {
     // cache key says it is.
     const titledPosters = await wantsTitledPosters(url.pathname, env);
     if (cacheKey && cacheKey.includes('/cat/') && titledPosters) cacheKey += '/titled';
+    // A row asked for by a logged-in install depends on choices saved with
+    // that login, which can change at any moment. The copy kept here is
+    // still shared and long-lived; only the app is told not to hold on to
+    // its own copy for an hour, or a changed choice would not show.
+    const personal = !!(cacheKey && cacheKey.includes('/cat/') && installKeyOfPath(url.pathname));
     if (cacheKey) {
       const hit = await edgeResponseMatch(cacheKey);
-      if (hit) return hit;
+      if (hit) return personal ? shortLivedForApp(hit) : hit;
     }
 
     const response = await this._dispatch(request, env, ctx, url, { titledPosters });
@@ -2852,7 +2871,7 @@ export default {
     if (cacheKey && response.status === 200) {
       edgeResponsePut(cacheKey, response);
     }
-    return response;
+    return personal && response.status === 200 ? shortLivedForApp(response) : response;
   },
 
   async _dispatch(request, env, ctx, url, { titledPosters = false } = {}) {
